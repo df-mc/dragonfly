@@ -93,7 +93,10 @@ func progressFromExperience(experience float64) (level int, progress float64) {
 	} else if d == 0 {
 		sol = -b / (2 * a)
 	}
-	return int(sol), sol - math.Trunc(sol)
+	level = int(sol)
+	// The progress is the part of the experience needed for the next level that was collected, which is not the
+	// fractional part of the solution of the quadratic formula as that is not linear within a level.
+	return level, (experience - float64(experienceForLevels(level))) / float64(experienceForLevel(level))
 }
 
 // experienceForLevels calculates the amount of experience needed in total to reach a certain level.
