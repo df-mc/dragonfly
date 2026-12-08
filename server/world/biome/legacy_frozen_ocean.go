@@ -32,7 +32,7 @@ func (LegacyFrozenOcean) WaterColour() color.RGBA {
 
 // Tags ...
 func (LegacyFrozenOcean) Tags() []string {
-	return []string{"legacy", "frozen", "ocean", "overworld", "spawns_cold_variant_farm_animals", "spawns_polar_bears_on_alternate_blocks", "fast_fishing", "high_seas"}
+	return []string{"legacy", "frozen", "ocean", "overworld", "spawns_cold_variant_farm_animals", "spawns_cold_variant_frogs", "spawns_polar_bears_on_alternate_blocks", "fast_fishing", "high_seas"}
 }
 
 // String ...

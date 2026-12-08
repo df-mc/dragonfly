@@ -32,7 +32,7 @@ func (SnowyTaigaMountains) WaterColour() color.RGBA {
 
 // Tags ...
 func (SnowyTaigaMountains) Tags() []string {
-	return []string{"animal", "cold", "forest", "monster", "mutated", "taiga", "overworld_generation", "spawns_cold_variant_farm_animals"}
+	return []string{"animal", "cold", "forest", "monster", "mutated", "taiga", "overworld_generation", "spawns_cold_variant_farm_animals", "spawns_cold_variant_frogs"}
 }
 
 // String ...

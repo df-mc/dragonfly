@@ -32,7 +32,7 @@ func (StonyPeaks) WaterColour() color.RGBA {
 
 // Tags ...
 func (StonyPeaks) Tags() []string {
-	return []string{"mountains", "monster", "overworld", "spawns_cold_variant_farm_animals"}
+	return []string{"mountains", "monster", "overworld", "spawns_cold_variant_farm_animals", "spawns_cold_variant_frogs"}
 }
 
 // String ...

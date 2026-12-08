@@ -32,7 +32,7 @@ func (ColdOcean) WaterColour() color.RGBA {
 
 // Tags ...
 func (ColdOcean) Tags() []string {
-	return []string{"cold", "monster", "ocean", "overworld", "spawns_cold_variant_farm_animals", "fast_fishing", "high_seas"}
+	return []string{"cold", "monster", "ocean", "overworld", "spawns_cold_variant_farm_animals", "spawns_cold_variant_frogs", "fast_fishing", "high_seas"}
 }
 
 // String ...
