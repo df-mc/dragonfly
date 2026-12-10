@@ -134,25 +134,10 @@ func netherNetKey(path string, log *slog.Logger) (*ecdsa.PrivateKey, error) {
 	return key, nil
 }
 
-// rakNetListenerFunc returns a Listener accepting RakNet connections on
-// UserConfig.Network.Address. It is the default transport of UserConfig.Config.
-func (uc UserConfig) rakNetListenerFunc(conf Config) (Listener, error) {
-	l, err := listenerConfig(conf).Listen("raknet", uc.Network.Address)
-	if err != nil {
-		return nil, fmt.Errorf("create RakNet listener: %w", err)
-	}
-	conf.Log.Info("RakNet listener running.", "addr", l.Addr())
-	return listener{Listener: l}, nil
-}
-
-// netherNetListenerFunc returns a Listener accepting NetherNet connections,
-// configured from UserConfig.Network.NetherNet.
+// netherNetListenerFunc returns a Listener accepting NetherNet connections on
+// UserConfig.Network.Address. It is the transport of UserConfig.Config.
 func (uc UserConfig) netherNetListenerFunc(conf Config) (Listener, error) {
 	nn := uc.Network.NetherNet
-	address := nn.Address
-	if address == "" {
-		address = uc.Network.Address
-	}
 	key, err := netherNetKey(nn.KeyFile, conf.Log.With("net origin", "nethernet"))
 	if err != nil {
 		return nil, err
@@ -161,12 +146,12 @@ func (uc UserConfig) netherNetListenerFunc(conf Config) (Listener, error) {
 	if err != nil {
 		return nil, fmt.Errorf("parse UDP port range: %w", err)
 	}
-	return NetherNetConfig{Address: address, Key: key, Domain: nn.Domain, UDPPorts: r}.Listener(conf)
+	return NetherNetConfig{Address: uc.Network.Address, Key: key, Domain: nn.Domain, UDPPorts: r}.Listener(conf)
 }
 
 // ListenNetwork returns a Listener accepting connections for conf over any
-// [minecraft.Network] at address, for transports beyond the built-in RakNet and
-// NetherNet ones. Use it from a Config.Listeners function.
+// [minecraft.Network] at address, for transports beyond the built-in NetherNet
+// one, such as [minecraft.RakNet]. Use it from a Config.Listeners function.
 func ListenNetwork(conf Config, network minecraft.Network, address string) (Listener, error) {
 	l, err := listenerConfig(conf).ListenNetwork(network, address)
 	if err != nil {
@@ -180,11 +165,10 @@ func ListenNetwork(conf Config, network minecraft.Network, address string) (List
 // matches the Config.Listeners function signature.
 //
 // Clients joining by address request '/v1/join' over HTTPS before plain HTTP, on the
-// server port and, for port 19132, also on 443 and 80, then join over RakNet if nothing
-// answers within a few seconds (see the go-nethernet endpoint package). So terminate
-// HTTPS with a trusted certificate on one of those ports to avoid the trust prompt, keep
-// RakNet listening while clients may fall back to it, and make sure every probed port
-// answers or refuses quickly: one that silently drops packets delays every join.
+// server port and, for port 19132, also on 443 and 80 (see the go-nethernet endpoint
+// package). So terminate HTTPS with a trusted certificate on one of those ports to avoid
+// the trust prompt, and make sure every probed port answers or refuses quickly: one that
+// silently drops packets delays every join.
 type NetherNetConfig struct {
 	// Address is the TCP address the HTTP signaling endpoint is served on. HTTPS should
 	// be terminated by a reverse proxy.
