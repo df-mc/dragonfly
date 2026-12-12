@@ -43,6 +43,7 @@ func init() {
 	world.RegisterBiome(GiantTreeTaigaHills{})
 	world.RegisterBiome(GravellyMountainsPlus{})
 	world.RegisterBiome(Grove{})
+	world.RegisterBiome(IceCaves{})
 	world.RegisterBiome(IceSpikes{})
 	world.RegisterBiome(JaggedPeaks{})
 	world.RegisterBiome(JungleEdge{})
