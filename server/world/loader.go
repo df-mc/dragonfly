@@ -1,7 +1,6 @@
 package world
 
 import (
-	"maps"
 	"math"
 	"sync"
 
@@ -43,24 +42,33 @@ func (l *Loader) World() *World {
 }
 
 // ChangeWorld changes the World of the Loader. The currently loaded chunks are reset and any future loading
-// is done from the new World.
+// is done from the new World. The Tx passed must be a transaction of the new World.
 func (l *Loader) ChangeWorld(tx *Tx, new *World) {
 	l.mu.Lock()
-	defer l.mu.Unlock()
+	old, left := l.w, l.loaded
+	l.loaded = make(map[ChunkPos]*Column)
+	clear(l.pending)
+	old.viewerMu.Lock()
+	delete(old.viewers, l)
+	old.viewerMu.Unlock()
+	l.world(new)
+	// Viewers may lock l.mu while entities are hidden from them below.
+	l.mu.Unlock()
 
-	loaded := maps.Clone(l.loaded)
-	l.w.exec(func(tx *Tx) {
-		for pos := range loaded {
-			tx.World().removeViewer(tx, pos, l)
+	// An earlier departure from this World may not have run yet. It must not leave
+	// l in any chunk: an entity crossing from such a chunk into one that l loaded
+	// again would not be shown.
+	new.removeLoader(tx, l)
+
+	old.Do(func(tx *Tx) {
+		if l.World() == old {
+			// The return already removed l from all chunks.
+			return
+		}
+		for pos := range left {
+			old.removeViewer(tx, pos, l)
 		}
 	})
-	clear(l.loaded)
-	clear(l.pending)
-	l.w.viewerMu.Lock()
-	delete(l.w.viewers, l)
-	l.w.viewerMu.Unlock()
-
-	l.world(new)
 }
 
 // ChangeRadius changes the maximum chunk radius of the Loader.
