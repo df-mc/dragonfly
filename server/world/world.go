@@ -84,6 +84,9 @@ type World struct {
 
 	viewerMu sync.Mutex
 	viewers  map[*Loader]Viewer
+	// leaving holds the chunks of Loaders that moved to another World and must
+	// still be removed from those chunks by this World's goroutine.
+	leaving map[*Loader][]ChunkPos
 }
 
 // transaction is a type that may be added to the transaction queue of a World.
@@ -145,6 +148,21 @@ func (w *World) exec(f execFunc) <-chan struct{} {
 	}
 	w.queue <- ntx
 	return c
+}
+
+// tryExec is like exec, but drops f instead of blocking if the queue is full.
+// A World's goroutine must use it to reach another World: two Worlds that wait
+// for room in each other's queue never continue.
+func (w *World) tryExec(f execFunc) {
+	ntx := normalTransaction{c: make(chan struct{}), f: f}
+	if w.conf.Synchronous {
+		ntx.Run(w)
+		return
+	}
+	select {
+	case w.queue <- ntx:
+	default:
+	}
 }
 
 func (w *World) weakExec(valid func() bool, cond *sync.Cond, f execFunc, allowClosed bool) <-chan bool {
@@ -1321,6 +1339,25 @@ func (w *World) addViewer(tx *Tx, c *Column, loader *Loader) {
 	}
 }
 
+// removeLeaving removes all Loaders that moved to another World from the chunks
+// they were viewing.
+func (w *World) removeLeaving(tx *Tx) {
+	w.viewerMu.Lock()
+	if len(w.leaving) == 0 {
+		w.viewerMu.Unlock()
+		return
+	}
+	leaving := w.leaving
+	w.leaving = make(map[*Loader][]ChunkPos)
+	w.viewerMu.Unlock()
+
+	for loader, chunks := range leaving {
+		for _, pos := range chunks {
+			w.removeViewer(tx, pos, loader)
+		}
+	}
+}
+
 // removeViewer removes a viewer from a chunk position. All entities will be
 // hidden from the viewer and no more calls will be made when events in the
 // chunk happen.
@@ -1332,14 +1369,18 @@ func (w *World) removeViewer(tx *Tx, pos ChunkPos, loader *Loader) {
 	if !ok {
 		return
 	}
-	if i := slices.Index(c.loaders, loader); i != -1 {
-		c.viewers = slices.Delete(c.viewers, i, i+1)
-		c.loaders = slices.Delete(c.loaders, i, i+1)
+	i := slices.Index(c.loaders, loader)
+	if i == -1 {
+		return
 	}
+	// The loader may have been closed in another World, which clears its viewer.
+	viewer := c.viewers[i]
+	c.viewers = slices.Delete(c.viewers, i, i+1)
+	c.loaders = slices.Delete(c.loaders, i, i+1)
 
 	// Hide all entities in the chunk from the viewer.
 	for _, entity := range c.Entities {
-		loader.viewer.HideEntity(entity.mustEntity(tx))
+		viewer.HideEntity(entity.mustEntity(tx))
 	}
 }
 

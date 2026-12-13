@@ -3,6 +3,7 @@ package world
 import (
 	"maps"
 	"math"
+	"slices"
 	"sync"
 
 	"github.com/go-gl/mathgl/mgl64"
@@ -43,23 +44,23 @@ func (l *Loader) World() *World {
 }
 
 // ChangeWorld changes the World of the Loader. The currently loaded chunks are reset and any future loading
-// is done from the new World.
+// is done from the new World. The Tx passed must be a transaction of the new World.
 func (l *Loader) ChangeWorld(tx *Tx, new *World) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	loaded := maps.Clone(l.loaded)
-	l.w.exec(func(tx *Tx) {
-		for pos := range loaded {
-			tx.World().removeViewer(tx, pos, l)
-		}
-	})
+	old := l.w
+	old.viewerMu.Lock()
+	delete(old.viewers, l)
+	old.leaving[l] = slices.Collect(maps.Keys(l.loaded))
+	old.viewerMu.Unlock()
 	clear(l.loaded)
 	clear(l.pending)
-	l.w.viewerMu.Lock()
-	delete(l.w.viewers, l)
-	l.w.viewerMu.Unlock()
 
+	// If l returns to a world that has not handled its departure yet, the
+	// departure must be handled before l views any chunks again.
+	tx.World().removeLeaving(tx)
+	old.tryExec(old.removeLeaving)
 	l.world(new)
 }
 
