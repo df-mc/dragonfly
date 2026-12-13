@@ -3502,7 +3502,11 @@ func (p *Player) Handler() Handler {
 }
 
 // broadcastItems broadcasts the items held to viewers.
-func (p *Player) broadcastItems(int, item.Stack, item.Stack) {
+func (p *Player) broadcastItems(_ int, before, after item.Stack) {
+	if before.Comparable(after) && before.Empty() == after.Empty() {
+		// Only send items if the type of the item changed.
+		return
+	}
 	for _, viewer := range p.viewers() {
 		viewer.ViewEntityItems(p)
 	}
