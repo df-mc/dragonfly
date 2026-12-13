@@ -671,7 +671,7 @@ func (s *Session) HandleInventories(tx *world.Tx, c Controllable, inv, offHand, 
 
 func (s *Session) broadcastInvFunc(tx *world.Tx, c Controllable) inventory.SlotFunc {
 	return func(slot int, before, after item.Stack) {
-		if slot == int(*s.heldSlot) && !(before.Comparable(after) && before.Empty() == after.Empty()) {
+		if slot == int(*s.heldSlot) && (!before.Comparable(after) || before.Empty() != after.Empty()) {
 			for _, viewer := range tx.Viewers(c.Position()) {
 				viewer.ViewEntityItems(c)
 			}
@@ -694,7 +694,7 @@ func (s *Session) broadcastEnderChestFunc(tx *world.Tx, _ Controllable) inventor
 
 func (s *Session) broadcastOffHandFunc(tx *world.Tx, c Controllable) inventory.SlotFunc {
 	return func(slot int, before, after item.Stack) {
-		if !(before.Comparable(after) && before.Empty() == after.Empty()) {
+		if !before.Comparable(after) || before.Empty() != after.Empty() {
 			for _, viewer := range tx.Viewers(c.Position()) {
 				viewer.ViewEntityItems(c)
 			}
