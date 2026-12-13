@@ -84,9 +84,6 @@ type World struct {
 
 	viewerMu sync.Mutex
 	viewers  map[*Loader]Viewer
-	// leaving holds the chunks of Loaders that moved to another World and must
-	// still be removed from those chunks by this World's goroutine.
-	leaving map[*Loader][]ChunkPos
 }
 
 // transaction is a type that may be added to the transaction queue of a World.
@@ -148,21 +145,6 @@ func (w *World) exec(f execFunc) <-chan struct{} {
 	}
 	w.queue <- ntx
 	return c
-}
-
-// tryExec is like exec, but drops f instead of blocking if the queue is full.
-// A World's goroutine must use it to reach another World: two Worlds that wait
-// for room in each other's queue never continue.
-func (w *World) tryExec(f execFunc) {
-	ntx := normalTransaction{c: make(chan struct{}), f: f}
-	if w.conf.Synchronous {
-		ntx.Run(w)
-		return
-	}
-	select {
-	case w.queue <- ntx:
-	default:
-	}
 }
 
 func (w *World) weakExec(valid func() bool, cond *sync.Cond, f execFunc, allowClosed bool) <-chan bool {
@@ -1269,6 +1251,8 @@ func (w *World) close() {
 	w.closeAcceptingEntityTasks.Store(true)
 	w.scheduleMu.Unlock()
 	<-w.exec(func(tx *Tx) {
+		w.removeDepartedLoaders(tx)
+
 		// Let user code run anything that needs to be finished before closing.
 		w.Handler().HandleClose(tx)
 		tx.runDeferred()
@@ -1339,21 +1323,21 @@ func (w *World) addViewer(tx *Tx, c *Column, loader *Loader) {
 	}
 }
 
-// removeLeaving removes all Loaders that moved to another World from the chunks
-// they were viewing.
-func (w *World) removeLeaving(tx *Tx) {
-	w.viewerMu.Lock()
-	if len(w.leaving) == 0 {
-		w.viewerMu.Unlock()
-		return
+// removeLoader removes a Loader from all chunks it is viewing.
+func (w *World) removeLoader(tx *Tx, loader *Loader) {
+	for pos := range w.chunks {
+		w.removeViewer(tx, pos, loader)
 	}
-	leaving := w.leaving
-	w.leaving = make(map[*Loader][]ChunkPos)
-	w.viewerMu.Unlock()
+}
 
-	for loader, chunks := range leaving {
-		for _, pos := range chunks {
-			w.removeViewer(tx, pos, loader)
+// removeDepartedLoaders removes all Loaders that changed to another World after
+// this World started closing, when their removal could no longer be scheduled.
+func (w *World) removeDepartedLoaders(tx *Tx) {
+	for pos, c := range w.chunks {
+		for _, l := range slices.Clone(c.loaders) {
+			if l.World() != w {
+				w.removeViewer(tx, pos, l)
+			}
 		}
 	}
 }
