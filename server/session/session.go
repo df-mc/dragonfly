@@ -33,8 +33,9 @@ import (
 // Session handles incoming packets from connections and sends outgoing packets by providing a thin layer
 // of abstraction over direct packets. A Session basically 'controls' an entity.
 type Session struct {
-	conf           Config
-	once, connOnce sync.Once
+	conf                           Config
+	once, connOnce, listRemoveOnce sync.Once
+	listed, spawned                atomic.Bool
 
 	ent      *world.EntityHandle
 	conn     Conn
@@ -265,6 +266,7 @@ func (s *Session) SetHandle(handle *world.EntityHandle, skin skin.Skin) {
 
 	s.joinSkin = skin
 	s.list().add(s)
+	s.listed.Store(true)
 }
 
 // Chat returns the chat that the Session is subscribed to and writes messages to.
@@ -286,6 +288,7 @@ func (s *Session) list() *List {
 // Spawn makes the Controllable passed spawn in the world.World.
 // The function passed will be called when the session stops running.
 func (s *Session) Spawn(c Controllable, tx *world.Tx) {
+	s.spawned.Store(true)
 	s.SendHealth(c.Health(), c.MaxHealth(), c.Absorption())
 	s.SendExperience(c.ExperienceLevel(), c.ExperienceProgress())
 	s.SendFood(c.Food(), 0, 0)
@@ -367,19 +370,30 @@ func (s *Session) close(tx *world.Tx, c Controllable) {
 
 	// This should always be called last due to the timing of the removal of
 	// entity runtime IDs.
-	s.list().remove(s, c)
-	s.entityMutex.Lock()
-	clear(s.entityRuntimeIDs)
-	clear(s.entities)
-	s.entityMutex.Unlock()
+	s.removeFromList(c)
+}
+
+// removeFromList removes the session from its session list at most once and
+// clears its local entity runtime ID mappings.
+func (s *Session) removeFromList(c Controllable) {
+	s.listRemoveOnce.Do(func() {
+		s.list().remove(s, c)
+		s.entityMutex.Lock()
+		clear(s.entityRuntimeIDs)
+		clear(s.entities)
+		s.entityMutex.Unlock()
+	})
 }
 
 // CloseConnection closes the underlying connection of the session so that the session ends up being closed
-// eventually.
+// eventually. If the session never spawned, it is also removed from its session list immediately.
 func (s *Session) CloseConnection() {
 	s.connOnce.Do(func() {
 		_ = s.conn.Close()
 		close(s.closeBackground)
+		if !s.spawned.Load() && s.listed.Load() {
+			s.removeFromList(nil)
+		}
 	})
 }
 

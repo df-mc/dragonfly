@@ -54,11 +54,16 @@ type Server struct {
 
 	listeners []Listener
 	incoming  chan incoming
+	closing   chan struct{}
 
-	pmu sync.RWMutex
+	pmu    sync.RWMutex
+	closed bool
 	// p holds a map of all players currently connected to the server. When they
 	// leave, they are removed from the map.
 	p map[uuid.UUID]*onlinePlayer
+	// admWg tracks in-flight connection admissions from before PlayerProvider.Load
+	// until the player is either spawned in Accept or aborted.
+	admWg sync.WaitGroup
 	// pwg is a sync.WaitGroup used to wait for all players to be disconnected
 	// before server shutdown, so that their data is saved properly.
 	pwg sync.WaitGroup
@@ -138,26 +143,21 @@ func (srv *Server) Accept() iter.Seq[*player.Player] {
 			if !ok {
 				return
 			}
-			srv.pmu.Lock()
-			srv.p[inc.p.handle.UUID()] = inc.p
-			srv.pmu.Unlock()
+			if srv.isClosed() {
+				srv.abortIncoming(inc, chat.MessageServerDisconnect.Resolve(inc.conf.Locale))
+				srv.admWg.Done()
+				continue
+			}
 
 			ret, err := world.Call(context.Background(), inc.w, func(tx *world.Tx) (bool, error) {
 				p := tx.AddEntity(inc.p.handle).(*player.Player)
 				inc.s.Spawn(p, tx)
+				srv.admWg.Done()
 				return !yield(p), nil
 			})
 			if err != nil {
-				srv.pmu.Lock()
-				delete(srv.p, inc.p.handle.UUID())
-				srv.pmu.Unlock()
-				srv.pwg.Done()
-				// Join failed before spawn: the entity was never added, so close
-				// the orphaned handle and fully tear the session down (Disconnect
-				// only writes a packet; CloseConnection frees the conn/goroutines).
-				_ = inc.p.handle.Close()
-				inc.s.Disconnect("join failed")
-				inc.s.CloseConnection()
+				srv.abortIncoming(inc, "join failed")
+				srv.admWg.Done()
 				continue
 			}
 			if ret {
@@ -165,6 +165,28 @@ func (srv *Server) Accept() iter.Seq[*player.Player] {
 			}
 		}
 	}
+}
+
+// isClosed reports whether server shutdown has started.
+func (srv *Server) isClosed() bool {
+	srv.pmu.RLock()
+	closed := srv.closed
+	srv.pmu.RUnlock()
+	return closed
+}
+
+// abortIncoming cleans up an admitted player that never spawned into a world.
+func (srv *Server) abortIncoming(inc incoming, reason string) {
+	srv.pmu.Lock()
+	delete(srv.p, inc.p.handle.UUID())
+	srv.pmu.Unlock()
+	srv.pwg.Done()
+	// Join failed before spawn: the entity was never added, so close the
+	// orphaned handle and fully tear the session down (Disconnect only writes a
+	// packet; CloseConnection frees the conn/goroutines and session list entry).
+	_ = inc.p.handle.Close()
+	inc.s.Disconnect(reason)
+	inc.s.CloseConnection()
 }
 
 // World returns the overworld of the server. Players will be spawned in this
@@ -329,6 +351,14 @@ func (srv *Server) Close() error {
 func (srv *Server) close() {
 	srv.conf.Log.Info("Server closing...")
 
+	// Stop admitting new connections and drain in-flight admissions before
+	// snapshotting players, waiting on pwg, or closing providers and worlds.
+	srv.pmu.Lock()
+	srv.closed = true
+	close(srv.closing)
+	srv.pmu.Unlock()
+	srv.admWg.Wait()
+
 	srv.conf.Log.Debug("Disconnecting players...")
 	for p := range srv.Players(nil) {
 		p.Disconnect(chat.MessageServerDisconnect.Resolve(p.Locale()))
@@ -353,6 +383,7 @@ func (srv *Server) close() {
 			srv.conf.Log.Error("Close listener: " + err.Error())
 		}
 	}
+	srv.wg.Wait()
 }
 
 // listen makes the Server listen for new connections from the Listener passed.
@@ -470,6 +501,32 @@ func (srv *Server) wait() {
 // finaliseConn finalises the session.Conn passed and adds it to the incoming
 // channel.
 func (srv *Server) finaliseConn(ctx context.Context, conn session.Conn, l Listener) {
+	srv.pmu.Lock()
+	if srv.closed {
+		srv.pmu.Unlock()
+		_ = l.Disconnect(conn, chat.MessageServerDisconnect.Resolve(language.English))
+		return
+	}
+	srv.admWg.Add(1)
+	srv.pmu.Unlock()
+
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			srv.admWg.Done()
+		}
+	}()
+
+	joinCtx, cancelJoin := context.WithCancel(ctx)
+	defer cancelJoin()
+	go func() {
+		select {
+		case <-srv.closing:
+			cancelJoin()
+		case <-joinCtx.Done():
+		}
+	}()
+
 	id := uuid.MustParse(conn.IdentityData().Identity)
 	data := srv.defaultGameData()
 
@@ -487,19 +544,56 @@ func (srv *Server) finaliseConn(ctx context.Context, conn session.Conn, l Listen
 
 	data.EmoteChatMuted = srv.conf.MuteEmoteChat
 
-	if err := conn.StartGameContext(ctx, data); err != nil {
+	if err := conn.StartGameContext(joinCtx, data); err != nil {
 		_ = l.Disconnect(conn, "Connection timeout.")
 
 		srv.conf.Log.Debug("spawn failed: "+err.Error(), "raddr", conn.RemoteAddr())
 		return
 	}
-	if _, ok := srv.Player(id); ok {
+
+	srv.pmu.RLock()
+	closed := srv.closed
+	_, exists := srv.p[id]
+	srv.pmu.RUnlock()
+	if closed {
+		_ = l.Disconnect(conn, chat.MessageServerDisconnect.Resolve(language.English))
+		return
+	}
+	if exists {
 		_ = l.Disconnect(conn, "Already logged in.")
 		srv.conf.Log.Debug("spawn failed: already logged in", "raddr", conn.RemoteAddr())
 		return
 	}
+
+	inc := srv.createPlayer(id, conn, d, w)
+	srv.pmu.Lock()
+	if srv.closed {
+		srv.pmu.Unlock()
+		_ = l.Disconnect(conn, chat.MessageServerDisconnect.Resolve(inc.conf.Locale))
+		_ = inc.p.handle.Close()
+		inc.s.CloseConnection()
+		return
+	}
+	if _, ok := srv.p[id]; ok {
+		srv.pmu.Unlock()
+		_ = l.Disconnect(conn, "Already logged in.")
+		_ = inc.p.handle.Close()
+		inc.s.CloseConnection()
+		srv.conf.Log.Debug("spawn failed: already logged in", "raddr", conn.RemoteAddr())
+		return
+	}
+	srv.p[id] = inc.p
+	srv.pwg.Add(1)
+	srv.pmu.Unlock()
+
 	_ = conn.WritePacket(&packet.ItemRegistry{Items: srv.customItems})
-	srv.incoming <- srv.createPlayer(id, conn, d, w)
+	inc.s.SetHandle(inc.p.handle, inc.conf.Skin)
+	select {
+	case srv.incoming <- inc:
+		handedOff = true
+	case <-srv.closing:
+		srv.abortIncoming(inc, chat.MessageServerDisconnect.Resolve(inc.conf.Locale))
+	}
 }
 
 // defaultGameData returns a minecraft.GameData as sent for a new player. It
@@ -578,10 +672,8 @@ func (srv *Server) handleSessionClose(tx *world.Tx, c session.Controllable) {
 }
 
 // createPlayer creates a new player instance using the UUID and connection
-// passed.
+// passed without registering it on the server or session list yet.
 func (srv *Server) createPlayer(id uuid.UUID, conn session.Conn, conf player.Config, w *world.World) incoming {
-	srv.pwg.Add(1)
-
 	s := session.Config{
 		Log:            srv.conf.Log,
 		MaxChunkRadius: srv.conf.MaxChunkRadius,
@@ -602,7 +694,6 @@ func (srv *Server) createPlayer(id uuid.UUID, conn session.Conn, conf player.Con
 	conf.Session = s
 
 	handle := world.EntitySpawnOpts{Position: conf.Position, ID: id}.New(player.Type, conf)
-	s.SetHandle(handle, conf.Skin)
 	return incoming{s: s, w: w, conf: conf, p: &onlinePlayer{name: conf.Name, xuid: conf.XUID, handle: handle}}
 }
 
