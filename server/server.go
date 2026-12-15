@@ -43,8 +43,9 @@ type Server struct {
 	conf     Config
 	sessions *session.List
 
-	once    sync.Once
-	started atomic.Pointer[time.Time]
+	once     sync.Once
+	starting atomic.Bool
+	started  atomic.Pointer[time.Time]
 
 	world, nether, end *world.World
 
@@ -58,9 +59,12 @@ type Server struct {
 
 	pmu    sync.RWMutex
 	closed bool
-	// p holds a map of all players currently connected to the server. When they
+	// p holds a map of all players currently spawned on the server. When they
 	// leave, they are removed from the map.
 	p map[uuid.UUID]*onlinePlayer
+	// pending reserves UUIDs of connections that passed duplicate checks and
+	// are waiting to spawn in Accept, keeping worldless handles out of p.
+	pending map[uuid.UUID]struct{}
 	// admWg tracks in-flight connection admissions from before PlayerProvider.Load
 	// until the player is either spawned in Accept or aborted.
 	admWg sync.WaitGroup
@@ -99,8 +103,7 @@ func New() *Server {
 // until the listeners are closed using a call to Close. Once Listen is called,
 // players may be accepted using Server.Accept().
 func (srv *Server) Listen() {
-	t := time.Now()
-	if !srv.started.CompareAndSwap(nil, &t) {
+	if !srv.starting.CompareAndSwap(false, true) {
 		panic("start server: already started")
 	}
 
@@ -117,6 +120,8 @@ func (srv *Server) Listen() {
 
 	srv.conf.Log.Info("Dragonfly server started.", "mc-version", protocol.CurrentVersion, "go-version", info.GoVersion, "commit", revision)
 	srv.startListening()
+	t := time.Now()
+	srv.started.Store(&t)
 	go srv.wait()
 }
 
@@ -143,28 +148,68 @@ func (srv *Server) Accept() iter.Seq[*player.Player] {
 			if !ok {
 				return
 			}
-			if srv.isClosed() {
-				srv.abortIncoming(inc, chat.MessageServerDisconnect.Resolve(inc.conf.Locale))
-				srv.admWg.Done()
-				continue
-			}
-
-			ret, err := world.Call(context.Background(), inc.w, func(tx *world.Tx) (bool, error) {
-				p := tx.AddEntity(inc.p.handle).(*player.Player)
-				inc.s.Spawn(p, tx)
-				srv.admWg.Done()
-				return !yield(p), nil
-			})
-			if err != nil {
-				srv.abortIncoming(inc, "join failed")
-				srv.admWg.Done()
-				continue
-			}
-			if ret {
+			if srv.acceptIncoming(inc, yield) {
 				return
 			}
 		}
 	}
+}
+
+// acceptIncoming spawns a single pending player into its world or aborts it,
+// releasing its admission WaitGroup token before invoking yield or returning.
+func (srv *Server) acceptIncoming(inc incoming, yield func(*player.Player) bool) (stop bool) {
+	id := inc.p.handle.UUID()
+	admDone := false
+	added := false
+	published := false
+	defer func() {
+		if admDone {
+			return
+		}
+		srv.pmu.Lock()
+		delete(srv.pending, id)
+		if published {
+			delete(srv.p, id)
+		}
+		srv.pmu.Unlock()
+		if published {
+			srv.pwg.Done()
+		}
+		if !added {
+			_ = inc.p.handle.Close()
+		}
+		inc.s.CloseConnection()
+		srv.admWg.Done()
+	}()
+
+	if srv.isClosed() {
+		srv.abortPending(inc, chat.MessageServerDisconnect.Resolve(inc.conf.Locale))
+		admDone = true
+		srv.admWg.Done()
+		return false
+	}
+
+	ret, err := world.Call(context.Background(), inc.w, func(tx *world.Tx) (bool, error) {
+		p := tx.AddEntity(inc.p.handle).(*player.Player)
+		added = true
+		srv.pmu.Lock()
+		delete(srv.pending, id)
+		srv.p[id] = inc.p
+		srv.pwg.Add(1)
+		srv.pmu.Unlock()
+		published = true
+		inc.s.Spawn(p, tx)
+		admDone = true
+		srv.admWg.Done()
+		return !yield(p), nil
+	})
+	if err != nil {
+		srv.abortPending(inc, "join failed")
+		admDone = true
+		srv.admWg.Done()
+		return false
+	}
+	return ret
 }
 
 // isClosed reports whether server shutdown has started.
@@ -175,12 +220,11 @@ func (srv *Server) isClosed() bool {
 	return closed
 }
 
-// abortIncoming cleans up an admitted player that never spawned into a world.
-func (srv *Server) abortIncoming(inc incoming, reason string) {
+// abortPending cleans up a pending player that never spawned into a world.
+func (srv *Server) abortPending(inc incoming, reason string) {
 	srv.pmu.Lock()
-	delete(srv.p, inc.p.handle.UUID())
+	delete(srv.pending, inc.p.handle.UUID())
 	srv.pmu.Unlock()
-	srv.pwg.Done()
 	// Join failed before spawn: the entity was never added, so close the
 	// orphaned handle and fully tear the session down (Disconnect only writes a
 	// packet; CloseConnection frees the conn/goroutines and session list entry).
@@ -305,7 +349,10 @@ func (srv *Server) Player(uuid uuid.UUID) (*world.EntityHandle, bool) {
 // found, the entity handle is returned and the bool returned holds a true
 // value. If not, the bool is false and the handle is nil
 func (srv *Server) PlayerByName(name string) (*world.EntityHandle, bool) {
-	if p, ok := sliceutil.SearchValue(slices.Collect(maps.Values(srv.p)), func(p *onlinePlayer) bool {
+	srv.pmu.RLock()
+	players := slices.Collect(maps.Values(srv.p))
+	srv.pmu.RUnlock()
+	if p, ok := sliceutil.SearchValue(players, func(p *onlinePlayer) bool {
 		return p.name == name
 	}); ok {
 		return p.handle, true
@@ -317,7 +364,10 @@ func (srv *Server) PlayerByName(name string) (*world.EntityHandle, bool) {
 // found, the entity handle is returned and the bool returned is true. If no
 // player with the XUID was found, nil and false are returned.
 func (srv *Server) PlayerByXUID(xuid string) (*world.EntityHandle, bool) {
-	if p, ok := sliceutil.SearchValue(slices.Collect(maps.Values(srv.p)), func(p *onlinePlayer) bool {
+	srv.pmu.RLock()
+	players := slices.Collect(maps.Values(srv.p))
+	srv.pmu.RUnlock()
+	if p, ok := sliceutil.SearchValue(players, func(p *onlinePlayer) bool {
 		return p.xuid == xuid
 	}); ok {
 		return p.handle, true
@@ -551,48 +601,35 @@ func (srv *Server) finaliseConn(ctx context.Context, conn session.Conn, l Listen
 		return
 	}
 
-	srv.pmu.RLock()
-	closed := srv.closed
-	_, exists := srv.p[id]
-	srv.pmu.RUnlock()
-	if closed {
-		_ = l.Disconnect(conn, chat.MessageServerDisconnect.Resolve(language.English))
-		return
-	}
-	if exists {
-		_ = l.Disconnect(conn, "Already logged in.")
-		srv.conf.Log.Debug("spawn failed: already logged in", "raddr", conn.RemoteAddr())
-		return
-	}
-
-	inc := srv.createPlayer(id, conn, d, w)
 	srv.pmu.Lock()
 	if srv.closed {
 		srv.pmu.Unlock()
-		_ = l.Disconnect(conn, chat.MessageServerDisconnect.Resolve(inc.conf.Locale))
-		_ = inc.p.handle.Close()
-		inc.s.CloseConnection()
+		_ = l.Disconnect(conn, chat.MessageServerDisconnect.Resolve(language.English))
 		return
 	}
 	if _, ok := srv.p[id]; ok {
 		srv.pmu.Unlock()
 		_ = l.Disconnect(conn, "Already logged in.")
-		_ = inc.p.handle.Close()
-		inc.s.CloseConnection()
 		srv.conf.Log.Debug("spawn failed: already logged in", "raddr", conn.RemoteAddr())
 		return
 	}
-	srv.p[id] = inc.p
-	srv.pwg.Add(1)
+	if _, ok := srv.pending[id]; ok {
+		srv.pmu.Unlock()
+		_ = l.Disconnect(conn, "Already logged in.")
+		srv.conf.Log.Debug("spawn failed: already logged in", "raddr", conn.RemoteAddr())
+		return
+	}
+	srv.pending[id] = struct{}{}
 	srv.pmu.Unlock()
 
 	_ = conn.WritePacket(&packet.ItemRegistry{Items: srv.customItems})
+	inc := srv.createPlayer(id, conn, d, w)
 	inc.s.SetHandle(inc.p.handle, inc.conf.Skin)
 	select {
 	case srv.incoming <- inc:
 		handedOff = true
 	case <-srv.closing:
-		srv.abortIncoming(inc, chat.MessageServerDisconnect.Resolve(inc.conf.Locale))
+		srv.abortPending(inc, chat.MessageServerDisconnect.Resolve(inc.conf.Locale))
 	}
 }
 
