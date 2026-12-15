@@ -40,7 +40,8 @@ import (
 // Server implements a Dragonfly server. It runs the main server loop and
 // handles the connections of players trying to join the server.
 type Server struct {
-	conf Config
+	conf     Config
+	sessions *session.List
 
 	once    sync.Once
 	started atomic.Pointer[time.Time]
@@ -183,6 +184,12 @@ func (srv *Server) Nether() *world.World {
 // entering an end portal in the world returned by the World method.
 func (srv *Server) End() *world.World {
 	return srv.end
+}
+
+// Chat returns the chat of the server. Players joining the server subscribe to
+// this chat and write their chat messages to it.
+func (srv *Server) Chat() *chat.Chat {
+	return srv.conf.Chat
 }
 
 // MaxPlayerCount returns the maximum amount of players that are allowed to
@@ -581,6 +588,8 @@ func (srv *Server) createPlayer(id uuid.UUID, conn session.Conn, conf player.Con
 		EmoteChatMuted: srv.conf.MuteEmoteChat,
 		JoinMessage:    srv.conf.JoinMessage,
 		QuitMessage:    srv.conf.QuitMessage,
+		Chat:           srv.conf.Chat,
+		List:           srv.sessions,
 		HandleStop:     srv.handleSessionClose,
 		BlockRegistry:  w.BlockRegistry(),
 	}.New(conn)
