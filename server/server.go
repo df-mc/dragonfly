@@ -43,9 +43,8 @@ type Server struct {
 	conf     Config
 	sessions *session.List
 
-	once     sync.Once
-	starting atomic.Bool
-	started  atomic.Pointer[time.Time]
+	once    sync.Once
+	started atomic.Pointer[time.Time]
 
 	world, nether, end *world.World
 
@@ -103,9 +102,15 @@ func New() *Server {
 // until the listeners are closed using a call to Close. Once Listen is called,
 // players may be accepted using Server.Accept().
 func (srv *Server) Listen() {
-	if !srv.starting.CompareAndSwap(false, true) {
+	t := time.Now()
+	srv.pmu.Lock()
+	if srv.started.Load() != nil {
+		srv.pmu.Unlock()
 		panic("start server: already started")
 	}
+	srv.wg.Add(len(srv.listeners))
+	srv.started.Store(&t)
+	srv.pmu.Unlock()
 
 	info, _ := debug.ReadBuildInfo()
 	if info == nil {
@@ -120,8 +125,6 @@ func (srv *Server) Listen() {
 
 	srv.conf.Log.Info("Dragonfly server started.", "mc-version", protocol.CurrentVersion, "go-version", info.GoVersion, "commit", revision)
 	srv.startListening()
-	t := time.Now()
-	srv.started.Store(&t)
 	go srv.wait()
 }
 
@@ -160,26 +163,10 @@ func (srv *Server) Accept() iter.Seq[*player.Player] {
 func (srv *Server) acceptIncoming(inc incoming, yield func(*player.Player) bool) (stop bool) {
 	id := inc.p.handle.UUID()
 	admDone := false
-	added := false
-	published := false
 	defer func() {
-		if admDone {
-			return
+		if !admDone {
+			srv.admWg.Done()
 		}
-		srv.pmu.Lock()
-		delete(srv.pending, id)
-		if published {
-			delete(srv.p, id)
-		}
-		srv.pmu.Unlock()
-		if published {
-			srv.pwg.Done()
-		}
-		if !added {
-			_ = inc.p.handle.Close()
-		}
-		inc.s.CloseConnection()
-		srv.admWg.Done()
 	}()
 
 	if srv.isClosed() {
@@ -190,8 +177,29 @@ func (srv *Server) acceptIncoming(inc incoming, yield func(*player.Player) bool)
 	}
 
 	ret, err := world.Call(context.Background(), inc.w, func(tx *world.Tx) (bool, error) {
+		published := false
+		spawned := false
+		defer func() {
+			if spawned {
+				return
+			}
+			srv.pmu.Lock()
+			delete(srv.pending, id)
+			if published {
+				delete(srv.p, id)
+			}
+			srv.pmu.Unlock()
+			if published {
+				srv.pwg.Done()
+			}
+			if e, ok := inc.p.handle.Entity(tx); ok {
+				tx.RemoveEntity(e)
+			}
+			_ = inc.p.handle.Close()
+			inc.s.CloseConnection()
+		}()
+
 		p := tx.AddEntity(inc.p.handle).(*player.Player)
-		added = true
 		srv.pmu.Lock()
 		delete(srv.pending, id)
 		srv.p[id] = inc.p
@@ -199,6 +207,7 @@ func (srv *Server) acceptIncoming(inc incoming, yield func(*player.Player) bool)
 		srv.pmu.Unlock()
 		published = true
 		inc.s.Spawn(p, tx)
+		spawned = true
 		admDone = true
 		srv.admWg.Done()
 		return !yield(p), nil
@@ -474,7 +483,6 @@ func (srv *Server) startListening() {
 	srv.makeItemComponents()
 	srv.makeDimensionData()
 
-	srv.wg.Add(len(srv.listeners))
 	for _, l := range srv.listeners {
 		go srv.listen(l)
 	}

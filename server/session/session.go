@@ -288,7 +288,16 @@ func (s *Session) list() *List {
 // Spawn makes the Controllable passed spawn in the world.World.
 // The function passed will be called when the session stops running.
 func (s *Session) Spawn(c Controllable, tx *world.Tx) {
-	s.spawned.Store(true)
+	defer func() {
+		if s.spawned.Load() {
+			return
+		}
+		if s.chunkLoader != nil {
+			s.chunkLoader.Close(tx)
+		}
+		s.Chat().Unsubscribe(c)
+	}()
+
 	s.SendHealth(c.Health(), c.MaxHealth(), c.Absorption())
 	s.SendExperience(c.ExperienceLevel(), c.ExperienceProgress())
 	s.SendFood(c.Food(), 0, 0)
@@ -319,6 +328,7 @@ func (s *Session) Spawn(c Controllable, tx *world.Tx) {
 		s.Chat().Writet(s.conf.JoinMessage, s.conn.IdentityData().DisplayName)
 	}
 
+	s.spawned.Store(true)
 	go s.background()
 	go s.handlePackets()
 }
