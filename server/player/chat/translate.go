@@ -45,14 +45,31 @@ func Translate(str TranslationString, params int, fallback string) Translation {
 	return Translation{str: str, params: params, fallback: fallback, format: "%v"}
 }
 
+// TranslateServer returns a Translation resolved and parameterised on the
+// server rather than by the client. The TranslationString must resolve to a
+// format string compatible with fmt.Sprintf. Client-side translation identifiers
+// are not resolved by the server.
+// The parameters and fallback work as described in Translate.
+func TranslateServer(str TranslationString, params int, fallback string) Translation {
+	t := Translate(str, params, fallback)
+	t.serverSide = true
+	return t
+}
+
 // Translation represents a TranslationString with additional formatting, that
 // may be filled out by calling F on it with a list of arguments for the
 // translation.
 type Translation struct {
-	str      TranslationString
-	format   string
-	params   int
-	fallback string
+	str        TranslationString
+	format     string
+	params     int
+	fallback   string
+	serverSide bool
+}
+
+// ServerSide reports whether translation parameters are formatted on the server.
+func (t Translation) ServerSide() bool {
+	return t.serverSide
 }
 
 // Zero returns false if a Translation was not created using Translate or
@@ -83,6 +100,8 @@ func (t Translation) Resolve(l language.Tag) string {
 // Arguments passed are converted to strings using fmt.Sprint(). Exceptions are
 // made for argument values of the type TranslationString, Translation and
 // translation, which are resolved based on the Translator's language.
+// For translations created using TranslateServer, argument types are preserved
+// for formatting using fmt.Sprintf, except for resolved TranslationString values.
 // Translations used as arguments should not require any parameters.
 func (t Translation) F(a ...any) translation {
 	if len(a) != t.params {
@@ -103,12 +122,26 @@ type translation struct {
 // Resolve translates the TranslationString of the translation to the language
 // passed and returns it.
 func (t translation) Resolve(l language.Tag) string {
-	return text.Colourf(t.t.format, t.t.str.Resolve(l))
+	resolved := t.t.str.Resolve(l)
+	if t.t.serverSide {
+		args := make([]any, len(t.params))
+		for i, arg := range t.params {
+			if str, ok := arg.(TranslationString); ok {
+				arg = str.Resolve(l)
+			}
+			args[i] = arg
+		}
+		return fmt.Sprintf(text.Colourf(t.t.format, resolved), args...)
+	}
+	return text.Colourf(t.t.format, resolved)
 }
 
 // Params returns a slice of values that are used to parameterise the
 // translation returned by Resolve.
 func (t translation) Params(l language.Tag) []string {
+	if t.t.serverSide {
+		return nil
+	}
 	params := make([]string, len(t.params))
 	for i, arg := range t.params {
 		if str, ok := arg.(TranslationString); ok {
