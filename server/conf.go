@@ -197,7 +197,9 @@ func (conf Config) New() *Server {
 		conf:     conf,
 		sessions: session.NewList(),
 		incoming: make(chan incoming),
+		closing:  make(chan struct{}),
 		p:        make(map[uuid.UUID]*onlinePlayer),
+		pending:  make(map[uuid.UUID]struct{}),
 		world:    &world.World{}, nether: &world.World{}, end: &world.World{},
 	}
 	for _, lf := range conf.Listeners {
