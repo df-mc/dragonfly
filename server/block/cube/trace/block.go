@@ -42,7 +42,7 @@ func (r BlockResult) BlockPosition() cube.Pos {
 // BlockIntercept returns a BlockResult with the block collided with and with the colliding vector closest to the start position,
 // if no colliding point was found, a zero BlockResult is returned and ok is false.
 func BlockIntercept(pos cube.Pos, src world.BlockSource, b world.Block, start, end mgl64.Vec3) (result BlockResult, ok bool) {
-	bbs := b.Model().BBox(pos, src)
+	bbs := model.OutlineBoxes(b.Model(), pos, src)
 	if len(bbs) == 0 {
 		return
 	}
@@ -84,7 +84,7 @@ func BlockIntersects(pos cube.Pos, src world.BlockSource, b world.Block, start, 
 		return BBoxIntersects(cube.Box(0, 0, 0, 1, 1, 1).Translate(pos.Vec3()), start, end)
 	}
 
-	for _, bb := range m.BBox(pos, src) {
+	for _, bb := range model.OutlineBoxes(m, pos, src) {
 		if BBoxIntersects(bb.Translate(pos.Vec3()), start, end) {
 			return true
 		}
