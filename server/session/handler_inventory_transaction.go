@@ -69,6 +69,13 @@ func (h *InventoryTransactionHandler) Handle(p packet.Packet, s *Session, tx *wo
 		}
 		return h.handleUseItemOnEntityTransaction(data, s, tx, c)
 	case *protocol.UseItemTransactionData:
+		if data.Hand == protocol.HandSlotOffHand {
+			h.resendInventories(s)
+			return nil
+		}
+		if data.Hand != protocol.HandSlotMainHand {
+			return fmt.Errorf("invalid hand %d in item use", data.Hand)
+		}
 		if err = s.VerifyAndSetHeldSlot(int(data.HotBarSlot), stackToItem(s.br, data.HeldItem.Stack), c); err != nil {
 			return
 		}
