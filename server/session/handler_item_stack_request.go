@@ -64,6 +64,10 @@ func (h *ItemStackRequestHandler) Handle(p packet.Packet, s *Session, tx *world.
 func (h *ItemStackRequestHandler) handleRequest(req protocol.ItemStackRequest, s *Session, tx *world.Tx, c Controllable) (err error) {
 	h.currentRequest = req.RequestID
 	defer func() {
+		// A created output only holds a result for the request that created it.
+		if it, _ := s.ui.Item(craftingResult); !it.Empty() {
+			_ = s.ui.SetItem(craftingResult, item.Stack{})
+		}
 		if err != nil {
 			h.reject(req.RequestID, s, tx)
 			return
