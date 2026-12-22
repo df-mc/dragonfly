@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"github.com/df-mc/dragonfly/server/entity/effect"
 	"github.com/df-mc/dragonfly/server/world"
-	"maps"
 	"reflect"
 	"slices"
 )
@@ -13,12 +12,23 @@ import (
 // a specific duration. Instant effects are applied instantly and not stored.
 type EffectManager struct {
 	initialEffects []effect.Effect
-	effects        map[reflect.Type]effect.Effect
+	effects        map[reflect.Type]activeEffect
+	generation     uint64
+}
+
+type activeEffect struct {
+	effect.Effect
+	generation uint64
+}
+
+func (m *EffectManager) store(t reflect.Type, e effect.Effect) {
+	m.generation++
+	m.effects[t] = activeEffect{e, m.generation}
 }
 
 // NewEffectManager creates and returns a new initialised EffectManager.
 func NewEffectManager(eff ...effect.Effect) *EffectManager {
-	return &EffectManager{effects: make(map[reflect.Type]effect.Effect), initialEffects: eff}
+	return &EffectManager{effects: make(map[reflect.Type]activeEffect), initialEffects: eff}
 }
 
 // Add adds an effect to the manager. If the effect is instant, it is applied to the Living entity passed
@@ -47,15 +57,15 @@ func (m *EffectManager) Add(e effect.Effect, entity Living) effect.Effect {
 
 	existing, ok := m.effects[typ]
 	if !ok {
-		m.effects[typ] = e
+		m.store(typ, e)
 
 		t.Start(entity, lvl)
 		return e
 	}
 	if existing.Level() > lvl || (existing.Level() == lvl && ((existing.Duration() > dur && !e.Infinite()) || existing.Infinite())) {
-		return existing
+		return existing.Effect
 	}
-	m.effects[typ] = e
+	m.store(typ, e)
 
 	existing.Type().(effect.LastingType).End(entity, existing.Level())
 	t.Start(entity, lvl)
@@ -83,13 +93,17 @@ func (m *EffectManager) Effect(e effect.Type) (effect.Effect, bool) {
 	}
 
 	existing, ok := m.effects[reflect.TypeOf(e)]
-	return existing, ok
+	return existing.Effect, ok
 }
 
 // Effects returns a list of all effects currently present in the effect manager. This will never include
 // effects that have expired.
 func (m *EffectManager) Effects() []effect.Effect {
-	return append(slices.Collect(maps.Values(m.effects)), m.initialEffects...)
+	all := slices.Grow([]effect.Effect(nil), len(m.effects)+len(m.initialEffects))
+	for _, e := range m.effects {
+		all = append(all, e.Effect)
+	}
+	return append(all, m.initialEffects...)
 }
 
 // Tick ticks the EffectManager, applying all of its effects to the Living entity passed when applicable and
@@ -100,14 +114,17 @@ func (m *EffectManager) Tick(entity Living, tx *world.Tx) {
 	m.flushInitialEffects(entity)
 
 	for i, eff := range m.effects {
-		if m.expired(eff) {
+		if m.expired(eff.Effect) {
 			delete(m.effects, i)
 			eff.Type().(effect.LastingType).End(entity, eff.Level())
 			update = true
 			continue
 		}
-		eff.Type().Apply(entity, eff)
-		m.effects[i] = eff.TickDuration()
+		eff.Type().Apply(entity, eff.Effect)
+		if current, ok := m.effects[i]; ok && current.generation == eff.generation {
+			eff.Effect = eff.TickDuration()
+			m.effects[i] = eff
+		}
 	}
 
 	if update {
