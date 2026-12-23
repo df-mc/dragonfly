@@ -154,6 +154,8 @@ type Data struct {
 	AllowAnonymousBlockDropsInEditorWorlds bool           `nbt:"allowAnonymousBlockDropsInEditorWorlds"`
 	PlayerWaypoints                        int32          `nbt:"playerwaypoints"`
 	ServerEditorConnectionPolicy           int32          `nbt:"serverEditorConnectionPolicy"`
+	EditorLevelMigrationVersion            int32          `nbt:"editorLevelMigrationVersion"`
+	InvisibleArmor                         bool           `nbt:"invisiblearmor"`
 }
 
 // FillDefault fills out d with all the default level.dat values.
