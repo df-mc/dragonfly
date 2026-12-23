@@ -35,6 +35,13 @@ func (b Basalt) BreakInfo() BreakInfo {
 	return newBreakInfo(1.25, pickaxeHarvestable, pickaxeEffective, oneOf(b)).withBlastResistance(4.2)
 }
 
+func (b Basalt) SmeltInfo() item.SmeltInfo {
+	if b.Polished {
+		return item.SmeltInfo{}
+	}
+	return newSmeltInfo(item.NewStack(SmoothBasalt{}, 1), 0.1)
+}
+
 // EncodeItem ...
 func (b Basalt) EncodeItem() (name string, meta int16) {
 	if b.Polished {
