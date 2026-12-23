@@ -90,5 +90,25 @@ func (h *ItemStackRequestHandler) handleSmithing(a *protocol.CraftRecipeStackReq
 		}
 		return h.createResults(s, tx, result.WithItem(trimmable.WithTrim(trim)))
 	}
-	return h.createResults(s, tx, result.WithItem(craft.Output()[0].Item()))
+	output := craft.Output()[0].Item()
+	fromSlot, fromTier, trim := smithingArmour(input.Item())
+	toSlot, toTier, preset := smithingArmour(output)
+	if fromSlot == toSlot && fromTier == (item.ArmourTierDiamond{}) && toTier == (item.ArmourTierNetherite{}) && !trim.Zero() && preset.Zero() {
+		output = output.(item.Trimmable).WithTrim(trim)
+	}
+	return h.createResults(s, tx, result.WithItem(output))
+}
+
+func smithingArmour(i world.Item) (slot int, tier item.ArmourTier, trim item.ArmourTrim) {
+	switch a := i.(type) {
+	case item.Helmet:
+		return 0, a.Tier, a.Trim
+	case item.Chestplate:
+		return 1, a.Tier, a.Trim
+	case item.Leggings:
+		return 2, a.Tier, a.Trim
+	case item.Boots:
+		return 3, a.Tier, a.Trim
+	}
+	return -1, nil, item.ArmourTrim{}
 }
