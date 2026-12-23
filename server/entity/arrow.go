@@ -76,6 +76,7 @@ func (arrowType) DecodeNBT(m map[string]any, data *world.EntityData) {
 		conf.PickupItem = item.NewStack(item.Arrow{Tip: conf.Potion}, 1)
 	}
 	conf.KnockBackForceAddend = enchantment.Punch.KnockBackMultiplier() * float64(nbtconv.Uint8(m, "enchantPunch"))
+	conf.PiercingLevel = int(nbtconv.Uint8(m, "enchantPiercing"))
 	conf.CollisionPosition = nbtconv.Pos(m, "StuckToBlockPos")
 
 	data.Data = conf.New()
@@ -89,6 +90,9 @@ func (arrowType) EncodeNBT(data *world.EntityData) map[string]any {
 		"auxValue":     int32(b.conf.Potion.Uint8() + 1),
 		"player":       boolByte(!b.conf.DisablePickup),
 		"isCreative":   boolByte(b.conf.PickupItem.Empty()),
+	}
+	if b.conf.PiercingLevel > 0 {
+		m["enchantPiercing"] = byte(b.conf.PiercingLevel)
 	}
 	// TODO: Save critical flag if Minecraft ever saves it?
 	if b.collided {
