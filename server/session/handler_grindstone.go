@@ -108,13 +108,14 @@ func experienceFromEnchantments(stack item.Stack) int {
 
 // stripPossibleEnchantments strips all enchantments possible, excluding curses.
 func stripPossibleEnchantments(stack item.Stack) item.Stack {
+	stack = stack.WithAnvilCost(0)
 	for _, enchant := range stack.Enchantments() {
 		if _, ok := enchant.Type().(curseEnchantment); ok {
 			continue
 		}
 		stack = stack.WithoutEnchantments(enchant.Type())
 	}
-	return stack.WithAnvilCost(0)
+	return stack
 }
 
 // nonZeroItem returns the item.Stack that exists out of two input items. The function expects at least one of the
