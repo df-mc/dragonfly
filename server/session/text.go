@@ -20,13 +20,24 @@ func (s *Session) SendMessage(message string) {
 
 // SendTranslation sends a translation localised for a specific language.Tag.
 func (s *Session) SendTranslation(t chat.Translation, l language.Tag, a []any) {
+	s.writePacket(translationPacket(t, l, a))
+}
+
+// translationPacket creates a text packet for a localised translation.
+func translationPacket(t chat.Translation, l language.Tag, a []any) *packet.Text {
 	tr := t.F(a...)
-	s.writePacket(&packet.Text{
+	if t.ServerSide() {
+		return &packet.Text{
+			TextType: packet.TextTypeRaw,
+			Message:  tr.Resolve(l),
+		}
+	}
+	return &packet.Text{
 		TextType:         packet.TextTypeTranslation,
 		NeedsTranslation: true,
 		Message:          tr.Resolve(l),
 		Parameters:       tr.Params(l),
-	})
+	}
 }
 
 // SendTip ...
