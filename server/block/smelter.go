@@ -183,6 +183,7 @@ func (s *smelter) tickSmelting(requirement, decrement time.Duration, lit bool, s
 	prevCookDuration := s.cookDuration
 	prevRemainingDuration := s.remainingDuration
 	prevMaxDuration := s.maxDuration
+	s.cookDuration = max(s.cookDuration, 0)
 
 	// Now get each item in the smelter. We don't need to validate errors here since we know the bounds of the smelter.
 	input, _ := s.inventory.Item(0)
@@ -259,7 +260,7 @@ func (s *smelter) tickSmelting(requirement, decrement time.Duration, lit bool, s
 	// We've run out of fuel, but we have some remaining cook duration, so instead of stopping entirely, we reduce the
 	// cook duration by the decrement.
 	if s.cookDuration > 0 && !lit {
-		s.cookDuration -= decrement
+		s.cookDuration = max(0, s.cookDuration-decrement)
 	}
 
 	// Update the viewers on the new durations.
