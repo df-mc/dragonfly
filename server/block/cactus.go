@@ -85,6 +85,10 @@ func (Cactus) CompostChance() float64 {
 	return 0.5
 }
 
+func (Cactus) SmeltInfo() item.SmeltInfo {
+	return newSmeltInfo(item.NewStack(item.Dye{Colour: item.ColourGreen()}, 1), 0.2)
+}
+
 // EncodeItem ...
 func (c Cactus) EncodeItem() (name string, meta int16) {
 	return "minecraft:cactus", 0
