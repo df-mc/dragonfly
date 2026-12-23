@@ -36,6 +36,11 @@ func (infinity) ConsumesArrows() bool {
 	return false
 }
 
+func (infinity) ConsumesArrow(a item.Arrow) bool {
+	_, meta := a.EncodeItem()
+	return meta != 0
+}
+
 // CompatibleWithEnchantment ...
 func (infinity) CompatibleWithEnchantment(t item.EnchantmentType) bool {
 	return t != Mending

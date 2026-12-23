@@ -1,7 +1,6 @@
 package item
 
 import (
-	"github.com/df-mc/dragonfly/server/item/potion"
 	"github.com/df-mc/dragonfly/server/world"
 	"github.com/df-mc/dragonfly/server/world/sound"
 	"math"
@@ -54,11 +53,7 @@ func (Bow) Release(releaser Releaser, tx *world.Tx, ctx *UseContext, duration ti
 		return
 	}
 
-	var tip potion.Potion
-	if !arrow.Empty() {
-		// Arrow is empty if not found in the creative inventory.
-		tip = arrow.Item().(Arrow).Tip
-	}
+	ammo, _ := arrow.Item().(Arrow)
 
 	held, _ := releaser.HeldItems()
 	damage, punchLevel, burnDuration, consume := 2.0, 0, time.Duration(0), !creative
@@ -72,7 +67,9 @@ func (Bow) Release(releaser Releaser, tx *world.Tx, ctx *UseContext, duration ti
 		if p, ok := enchant.Type().(interface{ PowerDamage(int) float64 }); ok {
 			damage += p.PowerDamage(enchant.Level())
 		}
-		if i, ok := enchant.Type().(interface{ ConsumesArrows() bool }); ok && !i.ConsumesArrows() {
+		if i, ok := enchant.Type().(interface{ ConsumesArrow(Arrow) bool }); ok {
+			consume = consume && i.ConsumesArrow(ammo)
+		} else if i, ok := enchant.Type().(interface{ ConsumesArrows() bool }); ok && !i.ConsumesArrows() {
 			consume = false
 		}
 	}
@@ -89,7 +86,7 @@ func (Bow) Release(releaser Releaser, tx *world.Tx, ctx *UseContext, duration ti
 		Critical:            force >= 1,
 		ObtainArrowOnPickup: !creative && consume,
 		PunchLevel:          punchLevel,
-		Tip:                 tip,
+		Tip:                 ammo.Tip,
 	}))
 	if f, ok := projectile.(interface{ SetOnFire(duration time.Duration) }); ok {
 		f.SetOnFire(burnDuration)
