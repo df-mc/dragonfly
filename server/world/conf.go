@@ -159,6 +159,7 @@ func (conf Config) New() *World {
 		r:                rand.New(conf.RandSource),
 		advance:          s.ref.Add(1) == 1,
 		conf:             conf,
+		redstoneBlock:    redstoneBlockLookup(conf.Blocks),
 		ra:               conf.Dim.Range(),
 		set:              s,
 	}

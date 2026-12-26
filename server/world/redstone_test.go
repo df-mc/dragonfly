@@ -2,12 +2,14 @@ package world
 
 import (
 	"context"
+	"fmt"
 	"math/rand/v2"
 	"slices"
 	"testing"
 	"time"
 
 	"github.com/df-mc/dragonfly/server/block/cube"
+	"github.com/df-mc/dragonfly/server/world/chunk"
 	"github.com/go-gl/mathgl/mgl64"
 )
 
@@ -16,7 +18,9 @@ var _ Handler = minimalRedstoneTestHandler{}
 type minimalRedstoneTestHandler struct{}
 
 func runWorld(w *World, f func(*Tx)) {
-	w.Do(f).Wait(context.Background())
+	if err := w.Do(f).Wait(context.Background()); err != nil {
+		panic(err)
+	}
 }
 
 func (minimalRedstoneTestHandler) HandleRedstoneUpdate(*Context, RedstoneUpdate)                {}
@@ -526,6 +530,167 @@ func TestRedstoneConsumerUpdatesBehindPoweredConductor(t *testing.T) {
 	}
 }
 
+// TestRedstoneUpdatesFromNearbyChange places or breaks a block near a powered consumer that was not updated yet. Only
+// changes within reach may update it, also from a chunk or sub chunk without redstone.
+func TestRedstoneUpdatesFromNearbyChange(t *testing.T) {
+	blocks, solid := redstonePoweredConductorTestRegistry(), redstoneSolidBlock{}
+	blocks.Finalize()
+	tests := []struct {
+		name                string
+		pos                 cube.Pos
+		b                   Block
+		conductor, consumer cube.Pos
+		want                bool
+	}{
+		{name: "place beside", pos: cube.Pos{15, 64, 8}, b: solid, conductor: cube.Pos{15, 90, 8}, consumer: cube.Pos{16, 64, 8}, want: true},
+		{name: "break beside", pos: cube.Pos{15, 64, 8}, b: blocks.Air(), conductor: cube.Pos{15, 64, 8}, consumer: cube.Pos{16, 64, 8}, want: true},
+		{name: "two away", pos: cube.Pos{14, 64, 8}, b: solid, conductor: cube.Pos{15, 90, 8}, consumer: cube.Pos{16, 64, 8}, want: true},
+		{name: "three away", pos: cube.Pos{13, 64, 8}, b: solid, conductor: cube.Pos{15, 64, 8}, consumer: cube.Pos{16, 64, 8}, want: true},
+		{name: "four away", pos: cube.Pos{12, 64, 8}, b: solid, conductor: cube.Pos{15, 64, 8}, consumer: cube.Pos{16, 64, 8}},
+		{name: "chunk corner", pos: cube.Pos{15, 64, 15}, b: solid, conductor: cube.Pos{15, 90, 8}, consumer: cube.Pos{16, 64, 16}, want: true},
+		{name: "negative border", pos: cube.Pos{2, 64, 8}, b: solid, conductor: cube.Pos{0, 64, 8}, consumer: cube.Pos{-1, 64, 8}, want: true},
+		{name: "sub chunk above", pos: cube.Pos{8, 61, 8}, b: solid, conductor: cube.Pos{8, 63, 8}, consumer: cube.Pos{8, 64, 8}, want: true},
+	}
+	for _, test := range tests {
+		for _, registry := range []BlockRegistry{blocks, redstoneCustomRegistry{blocks}} {
+			t.Run(fmt.Sprintf("%s/%T", test.name, registry), func(t *testing.T) {
+				w := Config{Synchronous: true, Blocks: registry}.New()
+				defer w.Close()
+
+				var powered bool
+				runWorld(w, func(tx *Tx) {
+					quiet := &SetOpts{DisableRedstoneUpdates: true}
+					tx.SetBlock(test.conductor, solid, quiet)
+					tx.SetBlock(test.consumer, redstoneCancellationConsumer{}, quiet)
+					tx.SetBlock(test.consumer.Side(cube.FaceUp), redstoneStrongSource{}, quiet)
+
+					tx.SetBlock(test.pos, test.b, nil)
+					w.redstone.tick(tx, 1)
+					powered = tx.Block(test.consumer).(redstoneCancellationConsumer).Powered
+				})
+				if powered != test.want {
+					t.Fatalf("consumer powered = %t, want %t", powered, test.want)
+				}
+			})
+		}
+	}
+}
+
+// TestRedstoneUpdatesFromEarlierChange adds redstone without updating it after a block beside it was changed.
+func TestRedstoneUpdatesFromEarlierChange(t *testing.T) {
+	blocks := redstonePoweredConductorTestRegistry()
+	blocks.Finalize()
+	consumer, source := blocks.BlockRuntimeID(redstoneCancellationConsumer{}), blocks.BlockRuntimeID(redstoneStrongSource{})
+	saved := chunk.New(blocks, Overworld.Range())
+	saved.SetBlock(0, 64, 8, 0, consumer)
+	saved.SetBlock(1, 64, 8, 0, source)
+
+	tests := []struct {
+		name string
+		add  func(tx *Tx)
+	}{
+		{name: "chunk load", add: func(tx *Tx) { tx.Block(cube.Pos{16, 64, 8}) }},
+		{name: "structure", add: func(tx *Tx) { tx.BuildStructure(cube.Pos{16, 64, 8}, redstoneTestStructure{}) }},
+		{name: "column write", add: func(tx *Tx) {
+			c := &Column{Chunk: tx.chunk(ChunkPos{1, 0}).Chunk}
+			c.SetBlock(0, 64, 8, 0, consumer)
+			c.SetBlock(1, 64, 8, 0, source)
+		}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			conf := Config{Synchronous: true, Blocks: blocks}
+			if test.name == "chunk load" {
+				conf.Provider = redstoneChunkProvider{pos: ChunkPos{1, 0}, c: saved}
+			}
+			w := conf.New()
+			defer w.Close()
+
+			var powered bool
+			runWorld(w, func(tx *Tx) {
+				tx.SetBlock(cube.Pos{15, 64, 8}, redstoneSolidBlock{}, nil)
+				test.add(tx)
+				w.redstone.tick(tx, 1)
+				powered = tx.Block(cube.Pos{16, 64, 8}).(redstoneCancellationConsumer).Powered
+			})
+			if !powered {
+				t.Fatal("consumer was not powered")
+			}
+		})
+	}
+}
+
+// TestRedstoneForgetsChangeInUnloadedChunk checks that a change no longer updates redstone once its chunk is unloaded.
+func TestRedstoneForgetsChangeInUnloadedChunk(t *testing.T) {
+	w := Config{Synchronous: true, Blocks: redstonePoweredConductorTestRegistry()}.New()
+	defer w.Close()
+
+	pos, consumerPos := cube.Pos{15, 64, 8}, cube.Pos{16, 64, 8}
+	var powered bool
+	runWorld(w, func(tx *Tx) {
+		tx.BuildStructure(consumerPos, redstoneTestStructure{})
+		tx.SetBlock(pos, redstoneSolidBlock{}, nil)
+		w.closeChunk(tx, ChunkPos{}, tx.chunk(ChunkPos{}))
+		tx.Block(pos)
+		w.redstone.tick(tx, 1)
+		powered = tx.Block(consumerPos).(redstoneCancellationConsumer).Powered
+	})
+	if powered {
+		t.Fatal("consumer was updated by a change in an unloaded chunk")
+	}
+}
+
+// TestRedstoneUpdateSourceIsNearestChange checks that unrelated changes outside the reach of redstone still count as
+// the source of an update if they are the nearest change.
+func TestRedstoneUpdateSourceIsNearestChange(t *testing.T) {
+	w := Config{Synchronous: true, Blocks: redstoneSignalLossTestRegistry()}.New()
+	defer w.Close()
+
+	pos, consumerPos, sourcePos := cube.Pos{12, 64, 8}, cube.Pos{16, 64, 8}, cube.Pos{24, 64, 8}
+	handler := &redstoneRecordingHandler{pos: consumerPos}
+	w.Handle(handler)
+	runWorld(w, func(tx *Tx) {
+		quiet := &SetOpts{DisableRedstoneUpdates: true}
+		tx.SetBlock(consumerPos, redstoneLossConsumer{}, quiet)
+		for x := consumerPos[0] + 1; x < sourcePos[0]; x++ {
+			tx.SetBlock(cube.Pos{x, 64, 8}, redstoneLossRelayer{}, quiet)
+		}
+		tx.SetBlock(pos, w.BlockRegistry().Air(), nil)
+		tx.SetBlock(sourcePos, redstoneLossSource{Power: 15}, nil)
+		w.redstone.tick(tx, 1)
+	})
+	if len(handler.updates) != 1 || handler.updates[0].Source != pos {
+		t.Fatalf("consumer updates = %+v, want one with source %v", handler.updates, pos)
+	}
+}
+
+// TestRedstoneUpdatesBlockEntity checks that a redstone block entity is found if its registered block is not redstone.
+func TestRedstoneUpdatesBlockEntity(t *testing.T) {
+	w := Config{Synchronous: true, Blocks: redstonePoweredConductorTestRegistry()}.New()
+	defer w.Close()
+
+	var updates int
+	runWorld(w, func(tx *Tx) {
+		tx.SetBlock(cube.Pos{8, 64, 8}, redstoneTestBlockEntity{updates: &updates}, &SetOpts{DisableRedstoneUpdates: true})
+		tx.SetBlock(cube.Pos{7, 64, 8}, redstoneSolidBlock{}, nil)
+		w.redstone.tick(tx, 1)
+	})
+	if updates != 1 {
+		t.Fatalf("block entity was updated %d times, want 1", updates)
+	}
+}
+
+// TestRedstonePendingChangesAreBounded edits a World that is never ticked.
+func TestRedstonePendingChangesAreBounded(t *testing.T) {
+	e, pos := newRedstoneEngine(0), cube.Pos{0, 64, 0}
+	for range redstonePendingLimit + 1 {
+		e.invalidateAroundBlockChange(pos, false, Overworld.Range())
+	}
+	if len(e.pending) != 0 || len(e.dirty) != 7 {
+		t.Fatalf("%d pending changes and %d dirty positions, want 0 and 7", len(e.pending), len(e.dirty))
+	}
+}
+
 func TestWeaklyPoweredConductorActivatesConsumerButNotDust(t *testing.T) {
 	w := Config{Synchronous: true, Blocks: redstoneWeakConductorTestRegistry()}.New()
 	defer w.Close()
@@ -940,6 +1105,45 @@ func redstonePoweredConductorTestRegistry() BlockRegistry {
 	registry.RegisterBlockState(BlockState{Name: "test:solid_block", Properties: map[string]any{}})
 	registry.RegisterBlock(redstoneSolidBlock{})
 	return registry
+}
+
+// redstoneChunkProvider is a Provider holding a single saved chunk.
+type redstoneChunkProvider struct {
+	NopProvider
+	pos ChunkPos
+	c   *chunk.Chunk
+}
+
+func (p redstoneChunkProvider) LoadColumn(pos ChunkPos, dim Dimension) (*chunk.Column, error) {
+	if pos == p.pos {
+		return &chunk.Column{Chunk: p.c}, nil
+	}
+	return p.NopProvider.LoadColumn(pos, dim)
+}
+
+// redstoneCustomRegistry is a BlockRegistry implemented outside this package.
+type redstoneCustomRegistry struct{ BlockRegistry }
+
+// redstoneTestBlockEntity is a redstone action stored as block entity of a block that is not redstone.
+type redstoneTestBlockEntity struct {
+	unknownBlock
+	updates *int
+}
+
+func (b redstoneTestBlockEntity) RedstonePowerActionUpdate(cube.Pos, *Tx, RedstoneUpdate) {
+	*b.updates++
+}
+func (redstoneTestBlockEntity) EncodeBlock() (string, map[string]any) { return "minecraft:stone", nil }
+
+// redstoneTestStructure is a consumer with a source to its east.
+type redstoneTestStructure struct{}
+
+func (redstoneTestStructure) Dimensions() [3]int { return [3]int{2, 1, 1} }
+func (redstoneTestStructure) At(x, _, _ int, _ func(x, y, z int) Block) (Block, Liquid) {
+	if x == 0 {
+		return redstoneCancellationConsumer{}, nil
+	}
+	return redstoneStrongSource{}, nil
 }
 
 func redstoneWeakConductorTestRegistry() BlockRegistry {

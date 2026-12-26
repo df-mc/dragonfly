@@ -120,6 +120,10 @@ type redstoneEngine struct {
 	evaluating        map[cube.Pos]struct{}
 	suppressedSources map[cube.Pos]int
 	torchBurnout      map[cube.Pos]redstoneTorchBurnout
+
+	// pending holds changes to blocks other than redstone that were not added to dirty yet, in order. They must be
+	// replayed before anything else is added.
+	pending []cube.Pos
 }
 
 // redstoneDirty records why a position needs redstone evaluation.
@@ -142,6 +146,14 @@ type redstoneTorchBurnout struct {
 const (
 	redstoneTorchBurnoutThreshold   = 8
 	redstoneTorchBurnoutWindowTicks = 60
+
+	// redstoneReach is how far from a changed block compile can find redstone: from a dirty neighbour, past the conductor
+	// next to it, to a component behind that conductor.
+	redstoneReach = 3
+	// redstonePendingLimit bounds the pending changes of a World that is edited without being ticked.
+	redstonePendingLimit = 1 << 16
+	// redstonePendingRetained is the largest capacity kept for pending changes between ticks.
+	redstonePendingRetained = 1 << 12
 )
 
 // redstoneGraph is the immediate-power network compiled for one engine tick. Edges are signal loss between relayers
@@ -181,17 +193,95 @@ func (e *redstoneEngine) invalidateAround(pos, changed cube.Pos, cause RedstoneU
 	e.invalidateAroundWith(pos, redstoneDirty{changed: changed, hasChanged: true, source: changed, hasSource: true, cause: cause}, r)
 }
 
-// invalidateAroundBlockChange marks pos and its direct neighbours dirty for a block change.
-func (e *redstoneEngine) invalidateAroundBlockChange(pos cube.Pos, before, after Block, cause RedstoneUpdateCause, r cube.Range) {
-	d := redstoneDirty{
+// invalidateAroundBlockChange marks pos and its direct neighbours dirty for a block or liquid change. relevant is true
+// if a redstone component was changed. Other changes stay pending until it is known if redstone is evaluated at all.
+func (e *redstoneEngine) invalidateAroundBlockChange(pos cube.Pos, relevant bool, r cube.Range) {
+	if e == nil {
+		return
+	}
+	if !relevant && len(e.pending) < redstonePendingLimit {
+		e.pending = append(e.pending, pos)
+		return
+	}
+	e.invalidateAroundWith(pos, redstoneDirty{
 		changed:                 pos,
 		hasChanged:              true,
-		changedRedstoneRelevant: isRedstoneRelevant(before) || isRedstoneRelevant(after),
+		changedRedstoneRelevant: relevant,
 		source:                  pos,
 		hasSource:               true,
-		cause:                   cause,
+		cause:                   RedstoneUpdateCauseBlockUpdate,
+	}, r)
+}
+
+// replayPending marks the positions around all pending changes dirty.
+func (e *redstoneEngine) replayPending(r cube.Range) {
+	if e == nil {
+		return
 	}
-	e.invalidateAroundWith(pos, d, r)
+	pending := e.pending
+	e.clearPending()
+	for _, pos := range pending {
+		e.invalidateAround(pos, pos, RedstoneUpdateCauseBlockUpdate, r)
+	}
+}
+
+// clearPending drops all pending changes.
+func (e *redstoneEngine) clearPending() {
+	e.pending = e.pending[:0]
+	if cap(e.pending) > redstonePendingRetained {
+		e.pending = nil
+	}
+}
+
+// pendingNearRedstone reports whether a sub chunk within redstoneReach of a pending change may hold redstone. If not,
+// evaluating the pending changes would have no effect.
+func (e *redstoneEngine) pendingNearRedstone(w *World) bool {
+	checked := make(map[SubChunkPos]struct{}, 8)
+	for _, pos := range e.pending {
+		fromX, toX := (int64(pos[0])-redstoneReach)>>4, (int64(pos[0])+redstoneReach)>>4
+		fromY, toY := (int64(pos[1])-redstoneReach)>>4, (int64(pos[1])+redstoneReach)>>4
+		fromZ, toZ := (int64(pos[2])-redstoneReach)>>4, (int64(pos[2])+redstoneReach)>>4
+		for x := fromX; x <= toX; x++ {
+			for y := fromY; y <= toY; y++ {
+				for z := fromZ; z <= toZ; z++ {
+					sub := SubChunkPos{int32(x), int32(y), int32(z)}
+					if _, ok := checked[sub]; ok {
+						continue
+					}
+					if w.redstoneInSubChunk(sub) {
+						return true
+					}
+					checked[sub] = struct{}{}
+				}
+			}
+		}
+	}
+	return false
+}
+
+// redstoneInSubChunk reports whether a loaded sub chunk may hold redstone. It may return true for a sub chunk that no
+// longer does, because palettes keep unused entries.
+func (w *World) redstoneInSubChunk(pos SubChunkPos) bool {
+	c, ok := w.chunks[ChunkPos{pos[0], pos[2]}]
+	index := int(pos[1]) - w.ra[0]>>4
+	if !ok || index < 0 || index >= len(c.Sub()) {
+		return false
+	}
+	if sub := c.Sub()[index]; !sub.Empty() {
+		palette := sub.Layer(0).Palette()
+		for i := range palette.Len() {
+			if w.redstoneBlock(palette.Value(uint16(i))) {
+				return true
+			}
+		}
+	}
+	// Block entities replace the block registered for their runtime ID and may be of a different type.
+	for bePos, b := range c.BlockEntities {
+		if int32(bePos[1]>>4) == pos[1] && isRedstoneRelevant(b) {
+			return true
+		}
+	}
+	return false
 }
 
 // invalidateAroundWith marks pos and its direct neighbours dirty using the same update context.
@@ -199,6 +289,7 @@ func (e *redstoneEngine) invalidateAroundWith(pos cube.Pos, d redstoneDirty, r c
 	if e == nil || pos.OutOfBounds(r) {
 		return
 	}
+	e.replayPending(r)
 	e.invalidate(pos, d, r)
 	pos.Neighbours(func(neighbour cube.Pos) {
 		e.invalidate(neighbour, d, r)
@@ -272,9 +363,14 @@ func (e *redstoneEngine) forget(pos cube.Pos) {
 
 // tick evaluates all dirty redstone positions for the current world tick.
 func (e *redstoneEngine) tick(tx *Tx, tick int64) {
-	if e == nil || len(e.dirty) == 0 {
+	if e == nil {
 		return
 	}
+	if len(e.dirty) == 0 && (len(e.pending) == 0 || !e.pendingNearRedstone(tx.World())) {
+		e.clearPending()
+		return
+	}
+	e.replayPending(tx.Range())
 	e.currentTick = tick
 	dirty := maps.Clone(e.dirty)
 	clear(e.dirty)
@@ -1179,6 +1275,18 @@ func classifyRedstoneBlock(b Block) (source, consumer, action, relayer bool) {
 func isRedstoneRelevant(b Block) bool {
 	source, consumer, action, relayer := classifyRedstoneBlock(b)
 	return source || consumer || action || relayer
+}
+
+// redstoneBlockLookup returns a function that reports whether the block with a runtime ID is redstone-relevant.
+func redstoneBlockLookup(blocks BlockRegistry) func(rid uint32) bool {
+	if br, ok := blocks.(*BasicBlockRegistry); ok {
+		return func(rid uint32) bool {
+			return int(rid) < len(br.blockInfos) && br.blockInfos[rid].get(blockFlagRedstone)
+		}
+	}
+	return func(rid uint32) bool {
+		return isRedstoneRelevant(blocks.BlockByRuntimeIDOrAir(rid))
+	}
 }
 
 // compareBlockPos orders positions deterministically by Y, Z, then X.

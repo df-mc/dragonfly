@@ -80,6 +80,7 @@ type World struct {
 	// be removed from the map.
 	scheduledUpdates *scheduledTickQueue
 	redstone         *redstoneEngine
+	redstoneBlock    func(rid uint32) bool // Reports whether a runtime ID is redstone-relevant.
 	neighbourUpdates []neighbourUpdate
 
 	viewerMu sync.Mutex
@@ -366,27 +367,15 @@ func (tx *Tx) setBlock(pos cube.Pos, b Block, opts *SetOpts) {
 	c := tx.chunk(chunkPosFromBlockPos(pos))
 
 	rid := w.conf.Blocks.BlockRuntimeID(b)
-	redstoneAfterRelevant := isRedstoneRelevant(b)
-	needOldBlock := !opts.DisableRedstoneUpdates || !redstoneAfterRelevant
-	needOldRID := needOldBlock || (rid != w.conf.Blocks.AirRuntimeID() && !opts.DisableLiquidDisplacement)
-
-	var oldRID uint32
-	if needOldRID {
-		oldRID = c.Block(x, y, z, 0)
-	}
-	var oldBlock Block
-	if needOldBlock {
-		oldBlock = w.conf.Blocks.BlockByRuntimeIDOrAir(oldRID)
-		if w.conf.Blocks.NBTBlock(oldRID) {
-			if blockEntity, ok := c.BlockEntities[pos]; ok {
-				oldBlock = blockEntity
-			}
+	before := c.Block(x, y, z, 0)
+	redstoneBefore, redstoneAfter := w.redstoneBlock(before), isRedstoneRelevant(b)
+	if w.conf.Blocks.NBTBlock(before) {
+		if blockEntity, ok := c.BlockEntities[pos]; ok {
+			redstoneBefore = isRedstoneRelevant(blockEntity)
 		}
 	}
-
-	var before uint32
-	if rid != w.conf.Blocks.AirRuntimeID() && !opts.DisableLiquidDisplacement {
-		before = oldRID
+	if !opts.KeepRedstonePower && (redstoneBefore || redstoneAfter) {
+		w.redstone.forget(pos)
 	}
 
 	c.modified = true
@@ -409,6 +398,7 @@ func (tx *Tx) setBlock(pos cube.Pos, b Block, opts *SetOpts) {
 				c.SetBlock(x, y, z, 1, airRID)
 				secondLayer = w.conf.Blocks.Air()
 				b = w.conf.Blocks.BlockByRuntimeIDOrAir(li)
+				redstoneAfter = w.redstoneBlock(li)
 			}
 		} else if w.conf.Blocks.LiquidDisplacingBlock(rid) {
 			if w.conf.Blocks.LiquidBlock(before) {
@@ -430,10 +420,6 @@ func (tx *Tx) setBlock(pos cube.Pos, b Block, opts *SetOpts) {
 		}
 	}
 
-	if !opts.KeepRedstonePower && (redstoneAfterRelevant || (needOldBlock && isRedstoneRelevant(oldBlock))) {
-		w.redstone.forget(pos)
-	}
-
 	for _, viewer := range viewers {
 		viewer.ViewBlockUpdate(pos, b, 0)
 	}
@@ -442,7 +428,7 @@ func (tx *Tx) setBlock(pos cube.Pos, b Block, opts *SetOpts) {
 		w.doBlockUpdatesAround(pos)
 	}
 	if !opts.DisableRedstoneUpdates {
-		w.redstone.invalidateAroundBlockChange(pos, oldBlock, b, RedstoneUpdateCauseBlockUpdate, w.Range())
+		w.redstone.invalidateAroundBlockChange(pos, redstoneBefore || redstoneAfter, w.Range())
 	}
 }
 
@@ -613,7 +599,7 @@ func (tx *Tx) setLiquid(pos cube.Pos, b Liquid) {
 	if b == nil {
 		w.removeLiquids(c, pos)
 		w.doBlockUpdatesAround(pos)
-		w.redstone.invalidateAround(pos, pos, RedstoneUpdateCauseBlockUpdate, w.Range())
+		w.redstone.invalidateAroundBlockChange(pos, false, w.Range())
 		return
 	}
 	x, y, z := uint8(pos[0]), int16(pos[1]), uint8(pos[2])
@@ -637,7 +623,7 @@ func (tx *Tx) setLiquid(pos cube.Pos, b Liquid) {
 	c.modified = true
 
 	w.doBlockUpdatesAround(pos)
-	w.redstone.invalidateAround(pos, pos, RedstoneUpdateCauseBlockUpdate, w.Range())
+	w.redstone.invalidateAroundBlockChange(pos, false, w.Range())
 }
 
 // removeLiquids removes any liquid blocks that may be present at a specific
@@ -1221,6 +1207,7 @@ func (w *World) saveChunk(_ *Tx, pos ChunkPos, c *Column) {
 func (w *World) closeChunk(tx *Tx, pos ChunkPos, c *Column) {
 	w.saveChunk(tx, pos, c)
 	w.scheduledUpdates.removeChunk(pos)
+	w.redstone.replayPending(w.Range())
 	w.redstone.removeChunk(pos)
 	// Note: We close c.Entities here because some entities may remove
 	// themselves from the world in their Close method, which can lead to
