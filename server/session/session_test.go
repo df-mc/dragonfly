@@ -71,6 +71,7 @@ func TestPacketBatchStop(t *testing.T) {
 		},
 		"other world": {
 			stop: func(s *testSession, ctx *player.Context) {
+				ctx.Cancel()
 				h := ctx.RemoveEntity(ctx.Player())
 				s.other.Do(func(tx *world.Tx) {
 					s.record("moved", tx)
@@ -80,16 +81,33 @@ func TestPacketBatchStop(t *testing.T) {
 			want: []string{"a", "b", "moved", "c", "d"}, txs: []int{2, 1, 2},
 		},
 		"same world": {
-			stop: func(_ *testSession, ctx *player.Context) { ctx.AddEntity(ctx.RemoveEntity(ctx.Player())) },
+			stop: func(_ *testSession, ctx *player.Context) {
+				ctx.Cancel()
+				ctx.AddEntity(ctx.RemoveEntity(ctx.Player()))
+			},
 			want: all, txs: []int{2, 2},
 		},
 		"player disconnected": {
-			stop: func(_ *testSession, ctx *player.Context) { ctx.Player().Disconnect() },
+			stop: func(_ *testSession, ctx *player.Context) {
+				ctx.Cancel()
+				ctx.Player().Disconnect()
+			},
 			want: all[:2], txs: []int{2}, closed: true,
+		},
+		"session closed directly": {
+			stop: func(s *testSession, ctx *player.Context) {
+				ctx.Cancel()
+				s.Close(ctx.Tx, ctx.Player())
+			},
+			want: all[:2], txs: []int{2}, closed: false,
 		},
 		"connection closed": {
 			stop: func(s *testSession, _ *player.Context) { s.CloseConnection() },
 			want: all[:2], txs: []int{2}, closed: true,
+		},
+		"connection closed while queued": {
+			end:  func(s *testSession) { s.CloseConnection() },
+			want: nil, txs: nil, closed: true,
 		},
 		"handler error": {
 			end: func(s *testSession) {

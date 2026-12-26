@@ -62,6 +62,9 @@ func (tx *Tx) DeferErr(f func(tx *Tx) error) *Task {
 // HasDeferred reports whether callbacks scheduled using Defer or DeferErr are
 // waiting for the current callback to complete.
 func (tx *Tx) HasDeferred() bool {
+	if tx.closed {
+		panic("world.Tx: use of transaction after transaction finishes is not permitted")
+	}
 	return len(tx.deferred) > 0
 }
 

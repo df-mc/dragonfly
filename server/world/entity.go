@@ -175,9 +175,12 @@ func (e *EntityHandle) Closed() bool {
 	}
 }
 
-// BindingVersion returns a number that changes every time the entity is removed
-// from its World, even if it is added back to the same World afterwards.
+// BindingVersion returns a number that changes every time the entity is added
+// to or removed from a World, or closed.
 func (e *EntityHandle) BindingVersion() uint64 {
+	if e == nil {
+		return 0
+	}
 	return e.worldVersion.Load()
 }
 
@@ -393,6 +396,7 @@ func (e *EntityHandle) setAndUnlockWorldAt(w *World, pos mgl64.Vec3) {
 	}
 	e.data.Pos = pos
 	e.w = w
+	e.worldVersion.Add(1)
 	e.cond.Broadcast()
 }
 

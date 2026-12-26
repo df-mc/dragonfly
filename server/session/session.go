@@ -379,8 +379,8 @@ func (s *Session) close(tx *world.Tx, c Controllable) {
 // eventually.
 func (s *Session) CloseConnection() {
 	s.connOnce.Do(func() {
-		_ = s.conn.Close()
 		close(s.closeBackground)
+		_ = s.conn.Close()
 	})
 }
 
@@ -423,6 +423,10 @@ const maxPacketBatch = 16
 // Once the connection is closed, handlePackets will return. Packets read before the client closed it are still handled.
 func (s *Session) handlePackets() {
 	defer func() {
+		// Ensure the connection and reader goroutine are always closed even if
+		// both owner teardown calls are skipped (e.g. ErrEntityClosed or a
+		// read-only world close). Running last preserves disconnect packets.
+		defer s.CloseConnection()
 		// First close the Controllable. This might lead to a world change
 		// (player might be dead while disconnecting, in which case it will
 		// respawn first).
@@ -469,6 +473,11 @@ func (s *Session) handlePackets() {
 func (s *Session) readPackets(queue chan<- packet.Packet, stop <-chan struct{}) {
 	defer close(queue)
 	for {
+		select {
+		case <-stop:
+			return
+		default:
+		}
 		pk, err := s.conn.ReadPacket()
 		if err != nil {
 			return
@@ -488,6 +497,9 @@ func (s *Session) readPackets(queue chan<- packet.Packet, stop <-chan struct{}) 
 func (s *Session) handlePacketBatch(pk packet.Packet, queue <-chan packet.Packet, tx *world.Tx, c Controllable) error {
 	version := s.ent.BindingVersion()
 	for n := 1; ; n++ {
+		if s.connectionClosed() {
+			return nil
+		}
 		if err := s.handlePacket(pk, tx, c); err != nil {
 			return err
 		}
