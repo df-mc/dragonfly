@@ -63,44 +63,41 @@ func (NopProvider) LoadPlayerSpawnPosition(uuid.UUID) (cube.Pos, bool, error) {
 func (NopProvider) SavePlayerSpawnPosition(uuid.UUID, cube.Pos) error { return nil }
 func (NopProvider) Close() error                                      { return nil }
 
-// providerUsers counts the open Worlds using each Provider, indexed by the key
-// of their lockedProvider.
-var (
-	providerUsersMu sync.Mutex
-	providerUsers   = make(map[any]int)
-)
-
 // lockedProvider wraps the Provider of a single World, serialising all calls
 // for providers that are not safe for concurrent use.
 type lockedProvider struct {
 	mu  sync.Mutex
 	p   Provider
-	key any // Identifies p in providerUsers.
+	s   *Settings
+	key any // Identifies p in s.providerUsers.
 }
 
 // newLockedProvider wraps p and registers its World as a user of p until the
 // lockedProvider is closed. s must be the Settings that the World got from p:
-// they identify p if it cannot be compared.
+// it scopes the reference count and identifies p if it cannot be compared.
 func newLockedProvider(p Provider, s *Settings) *lockedProvider {
-	l := &lockedProvider{p: p, key: s}
+	l := &lockedProvider{p: p, s: s, key: s}
 	if reflect.ValueOf(p).Comparable() {
 		l.key = p
 	}
-	providerUsersMu.Lock()
-	defer providerUsersMu.Unlock()
-	providerUsers[l.key]++
+	s.providerMu.Lock()
+	defer s.providerMu.Unlock()
+	if s.providerUsers == nil {
+		s.providerUsers = make(map[any]int)
+	}
+	s.providerUsers[l.key]++
 	return l
 }
 
 // release removes the World as a user of the wrapped Provider and returns
 // whether it has no users left.
 func (l *lockedProvider) release() bool {
-	providerUsersMu.Lock()
-	defer providerUsersMu.Unlock()
-	if providerUsers[l.key]--; providerUsers[l.key] > 0 {
+	l.s.providerMu.Lock()
+	defer l.s.providerMu.Unlock()
+	if l.s.providerUsers[l.key]--; l.s.providerUsers[l.key] > 0 {
 		return false
 	}
-	delete(providerUsers, l.key)
+	delete(l.s.providerUsers, l.key)
 	return true
 }
 

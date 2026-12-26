@@ -14,6 +14,9 @@ type Settings struct {
 	sync.Mutex
 	ref atomic.Int32 // Open Worlds using the Settings. The first one advances the time.
 
+	providerMu    sync.Mutex
+	providerUsers map[any]int
+
 	// Name is the display name of the World.
 	Name string
 	// Spawn is the spawn position of the World. New players that join the world will be spawned here.
