@@ -7,6 +7,7 @@ import (
 	"maps"
 	"math"
 	"net"
+	"reflect"
 	"slices"
 	"time"
 	_ "unsafe" // Imported for compiler directives.
@@ -781,7 +782,7 @@ func (s *Session) VerifySlot(slot int, expected item.Stack) error {
 
 	// The item the client claims to have must be identical to the one we have
 	// registered server-side.
-	if !s.equalsClientItem(clientSideItem, actual) {
+	if !equalsClientItem(clientSideItem, actual) {
 		s.sendItem(actual, slot, protocol.WindowIDInventory)
 		// Only ever debug these as they are frequent and expected to happen
 		// whenever client and server get out of sync.
@@ -1071,11 +1072,18 @@ func stackToItem(br world.BlockRegistry, it protocol.ItemStack) item.Stack {
 func stripItemValues(v any) any {
 	switch v := v.(type) {
 	case map[string]any:
+		if len(v) == 0 {
+			return v
+		}
 		m := make(map[string]any, len(v))
 		for k, val := range v {
 			if k != "dragonflyData" {
 				m[k] = stripItemValues(val)
 			}
+		}
+		if tag, ok := m["tag"].(map[string]any); ok && len(tag) == 0 {
+			// A nested item that has no NBT other than its values is encoded without a tag if those are left out.
+			delete(m, "tag")
 		}
 		return m
 	case []any:
@@ -1090,8 +1098,17 @@ func stripItemValues(v any) any {
 
 // equalsClientItem checks if an item.Stack obtained using stackToItem matches the actual server-side item.Stack. Item
 // values, which stackToItem leaves out, are not compared.
-func (s *Session) equalsClientItem(client, actual item.Stack) bool {
-	return client.Equal(actual) || client.Equal(stackToItem(s.br, stackFromItem(s.br, actual)))
+func equalsClientItem(client, actual item.Stack) bool {
+	if client.Equal(actual) {
+		return true
+	}
+	if client.Empty() || actual.Empty() || client.Count() != actual.Count() {
+		return false
+	}
+	clientName, clientMeta := client.Item().EncodeItem()
+	name, meta := actual.Item().EncodeItem()
+	return clientName == name && clientMeta == meta &&
+		reflect.DeepEqual(stripItemValues(item.WriteNBT(client, false)), stripItemValues(item.WriteNBT(actual, false)))
 }
 
 // instanceFromItem converts an item.Stack to its network ItemInstance representation.

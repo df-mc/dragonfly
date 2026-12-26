@@ -133,7 +133,7 @@ func (h *InventoryTransactionHandler) handleNormalTransaction(pk *packet.Invento
 	if count > actual.Count() {
 		return fmt.Errorf("tried to throw %v items, but held only %v in slot", count, actual.Count())
 	}
-	if !s.equalsClientItem(expected, actual) {
+	if !equalsClientItem(expected, actual) {
 		return fmt.Errorf("different item thrown than held in slot: %#v was thrown but held %#v", expected, actual)
 	}
 

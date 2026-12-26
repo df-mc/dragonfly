@@ -241,30 +241,32 @@ func (inv *Inventory) RemoveItem(it item.Stack) error {
 // visited. No items will be deducted from slots if the comparable function returns false.
 // If less than n items were removed, an error is returned.
 func (inv *Inventory) RemoveItemFunc(n int, comparable func(stack item.Stack) bool) error {
+	var changed []func()
+	defer func() {
+		// The functions called for changed slots may use the inventory, so it must be unlocked at this point.
+		for _, f := range changed {
+			f()
+		}
+	}()
+
 	inv.mu.Lock()
+	// Deferred last, so that it runs before the function above, even if comparable panics.
+	defer inv.mu.Unlock()
+
 	inv.check()
 	for slot, slotIt := range inv.slots {
 		if slotIt.Empty() || !comparable(slotIt) {
 			continue
 		}
-		c := slotIt.Count() - n
-
-		var f func()
-		if c <= 0 {
-			f = inv.setItem(slot, item.Stack{})
+		if c := slotIt.Count() - n; c <= 0 {
+			changed = append(changed, inv.setItem(slot, item.Stack{}))
 		} else {
-			f = inv.setItem(slot, slotIt.Grow(-n))
+			changed = append(changed, inv.setItem(slot, slotIt.Grow(-n)))
 		}
-
-		//noinspection GoDeferInLoop
-		defer f()
-
 		if n -= slotIt.Count(); n <= 0 {
 			break
 		}
 	}
-	inv.mu.Unlock()
-
 	if n > 0 {
 		return fmt.Errorf("could not remove all items from the inventory")
 	}

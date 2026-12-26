@@ -5,8 +5,10 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"image"
 	"log/slog"
 	"math"
+	"math/bits"
 	"net"
 	"slices"
 	"strings"
@@ -17,7 +19,9 @@ import (
 	"github.com/df-mc/dragonfly/server"
 	"github.com/df-mc/dragonfly/server/block"
 	"github.com/df-mc/dragonfly/server/block/cube"
+	"github.com/df-mc/dragonfly/server/entity"
 	"github.com/df-mc/dragonfly/server/item"
+	"github.com/df-mc/dragonfly/server/item/category"
 	"github.com/df-mc/dragonfly/server/item/recipe"
 	"github.com/df-mc/dragonfly/server/player"
 	"github.com/df-mc/dragonfly/server/session"
@@ -42,13 +46,14 @@ type testServer struct {
 	log    *errorLog
 }
 
-// newTestServer starts a testServer that is closed at the end of the test.
-func newTestServer(t *testing.T) *testServer {
+// newTestServer starts a testServer that is closed at the end of the test. The player.Provider may be nil.
+func newTestServer(t *testing.T, provider player.Provider) *testServer {
 	log := &errorLog{}
 	l := &testListener{conns: make(chan session.Conn), closed: make(chan struct{})}
 	srv := &testServer{l: l, log: log, joined: make(chan *world.EntityHandle), Server: server.Config{
 		Log:                     slog.New(slog.NewTextHandler(log, &slog.HandlerOptions{Level: slog.LevelError})),
 		Listeners:               []func(server.Config) (server.Listener, error){func(server.Config) (server.Listener, error) { return l, nil }},
+		PlayerProvider:          provider,
 		DisableResourceBuilding: true,
 	}.New()}
 	srv.Listen()
@@ -138,6 +143,9 @@ func (c *testClient) Close() error                                              
 func (c *testClient) ReadPacket() (packet.Packet, error) {
 	select {
 	case pk := <-c.in:
+		if pk == nil {
+			panic("read packet")
+		}
 		return pk, nil
 	case <-c.closed:
 		return nil, net.ErrClosed
@@ -245,37 +253,79 @@ type panicHandler struct{ player.NopHandler }
 func (panicHandler) HandleItemUse(*player.Context) { panic("item use") }
 func (panicHandler) HandleQuit(*player.Player)     { panic("quit") }
 
-// TestPacketPanicOnlyClosesSession guards against a panic in a packet handler terminating the process.
-func TestPacketPanicOnlyClosesSession(t *testing.T) {
-	srv := newTestServer(t)
-	other, c := srv.join(t), srv.join(t)
-	c.do(t, func(_ *world.Tx, p *player.Player) { p.Handle(panicHandler{}) })
+// kickHandler disconnects its player when it uses an item.
+type kickHandler struct{ player.NopHandler }
 
-	if c.send(t, clickBlock(protocol.UseItemActionClickAir, cube.Pos{}, 255)) {
-		t.Fatal("session was not closed after a panic")
-	}
-	if !other.send(t) {
-		t.Fatal("session of another player was closed")
-	}
-	if n := srv.PlayerCount(); n != 1 {
-		t.Fatalf("player count = %v, want 1", n)
-	}
-	for _, want := range []string{"handle *packet.InventoryTransaction", "close controllable", "panicHandler.HandleItemUse"} {
-		if !strings.Contains(srv.log.String(), want) {
-			t.Fatalf("log does not contain %q: %v", want, srv.log.String())
-		}
+func (kickHandler) HandleItemUse(ctx *player.Context) { ctx.Player().Disconnect("kicked") }
+
+// panicProvider is a player.Provider that panics when saving a player.
+type panicProvider struct{ player.NopProvider }
+
+func (panicProvider) Save(uuid.UUID, player.Config, *world.World) error { panic("save") }
+
+// TestPanicOnlyClosesSession guards against a panic while handling a packet or closing the session terminating the
+// process, or leaving anything of the player behind.
+func TestPanicOnlyClosesSession(t *testing.T) {
+	useItem := clickBlock(protocol.UseItemActionClickAir, cube.Pos{}, 255)
+	for _, test := range []struct {
+		name     string
+		provider player.Provider
+		handler  player.Handler
+		pk       packet.Packet
+		logs     []string
+	}{
+		{"packet handler and quit", nil, panicHandler{}, useItem, []string{"handle *packet.InventoryTransaction", "close controllable", "panicHandler.HandleItemUse"}},
+		{"kick and save", panicProvider{}, kickHandler{}, useItem, []string{"handle *packet.InventoryTransaction", "panicProvider.Save"}},
+		{"read packet", nil, player.NopHandler{}, nil, []string{"read packet"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			srv := newTestServer(t, test.provider)
+			other, c := srv.join(t), srv.join(t)
+			c.do(t, func(_ *world.Tx, p *player.Player) { p.Handle(test.handler) })
+
+			if test.pk != nil {
+				c.send(t, test.pk)
+			} else {
+				c.in <- nil
+			}
+			select {
+			case <-c.closed:
+			case <-time.After(timeout):
+				t.Fatal("connection was not closed after a panic")
+			}
+			other.do(t, func(tx *world.Tx, _ *player.Player) {
+				if n := len(slices.Collect(tx.Players())); n != 1 || srv.PlayerCount() != 1 {
+					t.Errorf("players in world = %v, on server = %v, want 1", n, srv.PlayerCount())
+				}
+			})
+			if !other.send(t) {
+				t.Error("session of another player was closed")
+			}
+			for _, want := range test.logs {
+				if !strings.Contains(srv.log.String(), want) {
+					t.Errorf("log does not contain %q: %v", want, srv.log.String())
+				}
+			}
+			if test.provider != nil {
+				// Server.Close would panic while saving the other player.
+				other.do(t, func(_ *world.Tx, p *player.Player) { p.Handle(kickHandler{}) })
+				other.send(t, test.pk)
+			}
+		})
 	}
 }
 
 // TestInvalidSkinDimensionsRejected guards against dimensions that overflow the size checks of gophertunnel.
 func TestInvalidSkinDimensionsRejected(t *testing.T) {
-	srv := newTestServer(t)
+	srv := newTestServer(t, nil)
 
+	const loginSide = 1 << (bits.UintSize/2 - 1) // loginSide * loginSide * 4 overflows to 0 as an int.
 	logins := map[string]func(d *login.ClientData){
-		"skin": func(d *login.ClientData) { d.SkinImageWidth, d.SkinImageHeight, d.SkinData = 1<<31, 1<<31, "" },
-		"cape": func(d *login.ClientData) { d.CapeImageWidth, d.CapeImageHeight = -64, -32 },
+		"skin":                func(d *login.ClientData) { d.SkinImageWidth, d.SkinImageHeight, d.SkinData = loginSide, loginSide, "" },
+		"cape":                func(d *login.ClientData) { d.CapeImageWidth, d.CapeImageHeight = -64, -32 },
+		"cape without height": func(d *login.ClientData) { d.CapeImageHeight, d.CapeData = 0, "" },
 		"animation": func(d *login.ClientData) {
-			d.AnimatedImageData[0].ImageWidth, d.AnimatedImageData[0].ImageHeight, d.AnimatedImageData[0].Image = 1<<31, 1<<31, ""
+			d.AnimatedImageData[0].ImageWidth, d.AnimatedImageData[0].ImageHeight, d.AnimatedImageData[0].Image = loginSide, loginSide, ""
 		},
 	}
 	for name, mutate := range logins {
@@ -317,7 +367,7 @@ func TestInvalidSkinDimensionsRejected(t *testing.T) {
 
 // TestMalformedItemNBT guards against item NBT sent by a client panicking while it is decoded.
 func TestMalformedItemNBT(t *testing.T) {
-	srv := newTestServer(t)
+	srv := newTestServer(t, nil)
 	c := srv.join(t)
 
 	nested := func(it map[string]any) map[string]any { return map[string]any{"Items": []any{it}} }
@@ -361,15 +411,29 @@ func TestMalformedItemNBT(t *testing.T) {
 	}
 }
 
+func init() { world.RegisterItem(chargedItem{}) }
+
+// chargedItem is a custom item that, like custom items may, encodes a bool but decodes the byte that a client returns.
+type chargedItem struct{ charged bool }
+
+func (chargedItem) EncodeItem() (string, int16) { return "test:charged", 0 }
+func (chargedItem) Name() string                { return "Charged" }
+func (chargedItem) Texture() image.Image        { return image.NewRGBA(image.Rect(0, 0, 16, 16)) }
+func (chargedItem) Category() category.Category { return category.Items() }
+func (c chargedItem) EncodeNBT() map[string]any { return map[string]any{"charged": c.charged} }
+func (chargedItem) DecodeNBT(m map[string]any) any {
+	return chargedItem{charged: m["charged"] == byte(1)}
+}
+
 // TestDropItemWithValues guards against items with values, which are not read back from the client, being treated as out
-// of sync.
+// of sync or losing those values.
 func TestDropItemWithValues(t *testing.T) {
-	c := newTestServer(t).join(t)
+	c := newTestServer(t, nil).join(t)
 
 	valued := item.NewStack(item.Diamond{}, 1).WithValue("key", "value")
 	box := block.NewShulkerBox()
 	_ = box.Inventory(nil, cube.Pos{}).SetItem(0, valued)
-	for slot, it := range []item.Stack{valued, item.NewStack(box, 1)} {
+	for slot, it := range []item.Stack{valued, item.NewStack(box, 1), item.NewStack(chargedItem{charged: true}, 1).WithValue("key", "value")} {
 		c.do(t, func(_ *world.Tx, p *player.Player) { _ = p.Inventory().SetItem(slot, it) })
 		var held protocol.ItemInstance
 		eventually(t, "server did not send the item", func() (ok bool) {
@@ -386,17 +450,27 @@ func TestDropItemWithValues(t *testing.T) {
 		}) {
 			t.Fatal("session was closed")
 		}
-		c.do(t, func(_ *world.Tx, p *player.Player) {
+		c.do(t, func(tx *world.Tx, p *player.Player) {
 			if left, _ := p.Inventory().Item(slot); !left.Empty() {
 				t.Errorf("%v was not dropped", left)
 			}
+			if slot == 2 {
+				// Dropping an item decodes its own encoding, in which chargedItem does not support the bool.
+				return
+			}
+			for e := range tx.Entities() {
+				if ent, ok := e.(*entity.Ent); ok && ent.Behaviour().(*entity.ItemBehaviour).Item().Equal(it) {
+					return
+				}
+			}
+			t.Errorf("no dropped item is equal to %v with its values", it)
 		})
 	}
 }
 
 // TestSmithingWithEmptySlots guards against empty smithing table slots panicking or being accepted as an ingredient.
 func TestSmithingWithEmptySlots(t *testing.T) {
-	srv := newTestServer(t)
+	srv := newTestServer(t, nil)
 	// Unlike vanilla recipes, this one has no item tags or variants, so its ingredients are compared as plain stacks.
 	diamond := item.NewStack(item.Diamond{}, 1)
 	recipe.Register(recipe.NewSmithingTransform(diamond, diamond, diamond, diamond, "smithing_table"))
@@ -430,8 +504,11 @@ func TestSmithingWithEmptySlots(t *testing.T) {
 
 // TestExtremeMovement guards against finite but extreme positions causing endless loops and allocations.
 func TestExtremeMovement(t *testing.T) {
-	c := newTestServer(t).join(t)
-	var start mgl64.Vec3
+	c := newTestServer(t, nil).join(t)
+	var (
+		start mgl64.Vec3
+		yaw   float32
+	)
 	c.do(t, func(_ *world.Tx, p *player.Player) {
 		p.SetGameMode(world.GameModeSurvival)
 		p.StartSprinting()
@@ -439,7 +516,9 @@ func TestExtremeMovement(t *testing.T) {
 	})
 	move := func(pos mgl32.Vec3) {
 		t.Helper()
-		if !c.send(t, &packet.PlayerAuthInput{Position: pos, InputData: protocol.NewInputFlags(packet.InputFlagCount)}) {
+		// The rotation always changes, as a pending teleport is not acknowledged by a client that does not move at all.
+		yaw += 10
+		if !c.send(t, &packet.PlayerAuthInput{Position: pos, Yaw: yaw, HeadYaw: yaw, InputData: protocol.NewInputFlags(packet.InputFlagCount)}) {
 			t.Fatalf("session was closed after moving to %v", pos)
 		}
 	}
@@ -466,11 +545,20 @@ func TestExtremeMovement(t *testing.T) {
 			t.Errorf("food = %v after extreme exhaustion, want 0", p.Food())
 		}
 	})
+
+	c.do(t, func(_ *world.Tx, p *player.Player) { p.Teleport(start) })
+	move(mgl32.Vec3{float32(math.NaN()), float32(math.NaN()), float32(math.NaN())})
+	move(mgl32.Vec3{2e7, float32(start[1]) + 1.62, 2e7})
+	c.do(t, func(_ *world.Tx, p *player.Player) {
+		if p.Position() != start {
+			t.Errorf("position = %v, want a teleport to %v not to be acknowledged by NaN", p.Position(), start)
+		}
+	})
 }
 
 // TestBlockFace guards against block faces that do not exist, and those of replaced blocks, being used for placement.
 func TestBlockFace(t *testing.T) {
-	srv := newTestServer(t)
+	srv := newTestServer(t, nil)
 	place := func(it world.Item, clicked world.Block, face int32) (placed world.Block, open bool) {
 		t.Helper()
 		c := srv.join(t)

@@ -38,6 +38,7 @@ func (h PlayerAuthInputHandler) handleMovement(pk *packet.PlayerAuthInput, s *Se
 
 	reference := [...]float64{pitch, yaw, yaw, pos[0], pos[1] + 1.62, pos[2]}
 	limits := [...]float64{math.MaxFloat32, math.MaxFloat32, math.MaxFloat32, maxHorizontalPosition, maxVerticalPosition, maxHorizontalPosition}
+	var posReplaced bool
 	for i, v := range [...]*float32{&pk.Pitch, &pk.Yaw, &pk.HeadYaw, &pk.Position[0], &pk.Position[1], &pk.Position[2]} {
 		f := float64(*v)
 		if math.IsNaN(f) || math.Abs(f) > limits[i] {
@@ -47,7 +48,12 @@ func (h PlayerAuthInputHandler) handleMovement(pk *packet.PlayerAuthInput, s *Se
 			// server-side. Positions far outside of any world are treated the same way.
 			s.conf.Log.Debug("process packet: PlayerAuthInput: found nan/inf/out of range values. assuming server-side values", "pos", fmt.Sprint(pk.Position), "yaw", pk.Yaw, "head-yaw", pk.HeadYaw, "pitch", pk.Pitch)
 			*v = float32(reference[i])
+			posReplaced = posReplaced || i >= 3
 		}
+	}
+	if posReplaced && s.teleportPos.Load() != nil {
+		// The server-side position is that of the pending teleport, so using it would wrongly acknowledge the teleport.
+		return nil
 	}
 
 	pk.Position = pk.Position.Sub(mgl32.Vec3{0, 1.62}) // Sub the base offset of players from the pos.
@@ -175,7 +181,7 @@ func (h PlayerAuthInputHandler) handleUseItemData(data protocol.UseItemTransacti
 	defer s.swingingArm.Store(false)
 
 	held, _ := c.HeldItems()
-	if !s.equalsClientItem(stackToItem(s.br, data.HeldItem.Stack), held) {
+	if !equalsClientItem(stackToItem(s.br, data.HeldItem.Stack), held) {
 		s.conf.Log.Debug("process packet: PlayerAuthInput: UseItemTransaction: mismatch between actual held item and client held item")
 		return nil
 	}
