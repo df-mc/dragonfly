@@ -18,6 +18,7 @@ func (*RequestChunkRadiusHandler) Handle(p packet.Packet, s *Session, tx *world.
 	s.chunkRadius = pk.ChunkRadius
 
 	s.chunkLoader.ChangeRadius(tx, int(pk.ChunkRadius))
+	s.chunksDirty.Store(true)
 
 	s.writePacket(&packet.ChunkRadiusUpdated{ChunkRadius: s.chunkRadius})
 	return nil
