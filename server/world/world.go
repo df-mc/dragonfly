@@ -165,7 +165,7 @@ func (w *World) weakExec(valid func() bool, cond *sync.Cond, f execFunc, allowCl
 		return c
 	}
 	w.scheduleMu.Lock()
-	if w.closed.Load() && !w.closeAcceptingEntityTasks.Load() && !allowClosed {
+	if w.closed.Load() && !allowClosed {
 		w.scheduleMu.Unlock()
 		c <- false
 		return c
@@ -860,6 +860,7 @@ func (w *World) addEntity(tx *Tx, handle *EntityHandle) Entity {
 // addEntityAt adds an EntityHandle to a World at the position passed.
 func (w *World) addEntityAt(tx *Tx, handle *EntityHandle, pos mgl64.Vec3) Entity {
 	handle.setAndUnlockWorldAt(w, pos)
+	defer handle.markWorldReady(w)
 	chunkPos := chunkPosFromVec3(handle.data.Pos)
 	w.entities[handle] = chunkPos
 
@@ -872,7 +873,6 @@ func (w *World) addEntityAt(tx *Tx, handle *EntityHandle, pos mgl64.Vec3) Entity
 		showEntity(e, v)
 	}
 	w.Handler().HandleEntitySpawn(tx, e)
-	handle.markWorldReady(w)
 	return e
 }
 

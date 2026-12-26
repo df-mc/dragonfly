@@ -143,7 +143,10 @@ func (e *EntityHandle) Type() EntityType {
 // A non-nil Entity is returned only if the entity's world matches the world of
 // the Tx. If they do not match, false is returned.
 func (e *EntityHandle) Entity(tx *Tx) (Entity, bool) {
-	if e == nil || e.w != tx.World() {
+	if e == nil {
+		return nil, false
+	}
+	if _, ok := tx.World().entities[e]; !ok {
 		return nil, false
 	}
 	return e.t.Open(tx, e, &e.data), true
@@ -239,7 +242,7 @@ func (e *EntityHandle) execWorld(f func(tx *Tx, e Entity), weak bool, cancel <-c
 		e.cond.L.Unlock()
 		return false
 	}
-	if e.w.closed.Load() && !e.w.closeAcceptingEntityTasks.Load() && e.w != allowedCloseWorld {
+	if e.w.closed.Load() && e.w != allowedCloseWorld {
 		if weak {
 			e.clearWeakTxActiveLocked()
 		}
@@ -264,7 +267,7 @@ func (e *EntityHandle) execWorld(f func(tx *Tx, e Entity), weak bool, cancel <-c
 		ran.Store(true)
 		f(tx, ent)
 	}, allowedCloseWorld)
-	if !ret && e.w != nil && e.w != closeWorld && e.w.closed.Load() && !e.w.closeAcceptingEntityTasks.Load() && e.w != allowedCloseWorld {
+	if !ret && e.w != nil && e.w != closeWorld && e.worldReady && e.w.closed.Load() && e.w != allowedCloseWorld {
 		e.clearWeakTxActiveLocked()
 		e.cond.L.Unlock()
 		return false

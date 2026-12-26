@@ -300,6 +300,12 @@ func (s *Session) list() *List {
 // connection closes before it spawned, Spawn closes the Controllable and
 // returns false.
 func (s *Session) Spawn(c Controllable, tx *world.Tx) (spawned bool) {
+	if _, ok := s.ent.Entity(tx); !ok {
+		if s.connectionClosed() {
+			go s.stop()
+		}
+		return false
+	}
 	s.c = c
 	if s.connectionClosed() {
 		s.abortSpawn(tx)
