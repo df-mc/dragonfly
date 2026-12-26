@@ -172,13 +172,12 @@ func (b *brewer) setFuel(fuel, maxFuel int32) {
 // items for the necessary duration.
 func (b *brewer) tickBrewing(block string, pos cube.Pos, tx *world.Tx) {
 	brewed, changes, updateViewers := b.advanceBrewing(block)
-	if brewed {
-		// Runs last, so that handlers of the sound see the new items.
-		defer tx.PlaySound(pos.Vec3Centre(), sound.PotionBrewed{})
-	}
-	// Deferred so that the inventory changes even if a viewer panics.
-	defer applySlotChanges(b.inventory, changes)
+	// Applied first, so that slots changed by viewers below are not overwritten.
+	applySlotChanges(b.inventory, changes)
 	updateViewers()
+	if brewed {
+		tx.PlaySound(pos.Vec3Centre(), sound.PotionBrewed{})
+	}
 }
 
 // advanceBrewing advances the duration of the brewer by a tick. It returns whether brewing finished, the inventory

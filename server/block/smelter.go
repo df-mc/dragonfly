@@ -179,8 +179,8 @@ func (s *smelter) setDurations(remaining, max, cook time.Duration) {
 // items for the necessary duration.
 func (s *smelter) tickSmelting(requirement, decrement time.Duration, lit bool, supported func(item.SmeltInfo) bool) bool {
 	lit, changes, updateViewers := s.advanceSmelting(requirement, decrement, lit, supported)
-	// Deferred so that the inventory changes even if a viewer panics.
-	defer applySlotChanges(s.inventory, changes)
+	// Applied first, so that slots changed by viewers below are not overwritten.
+	applySlotChanges(s.inventory, changes)
 	updateViewers()
 	return lit
 }

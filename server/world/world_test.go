@@ -2,6 +2,7 @@ package world
 
 import (
 	"context"
+	"fmt"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -178,18 +179,28 @@ func TestProviderClosedWhileSettingsShared(t *testing.T) {
 	}
 }
 
-// Providers that cannot be compared must not panic and close with their World,
+// Providers that cannot be compared must be closed by their last World too,
 // including those of a comparable type that hold a value that is not.
 func TestIncomparableProviderClosedWithWorld(t *testing.T) {
 	for name, extra := range map[string]any{"comparable": 0, "incomparable": []int{}} {
-		t.Run(name, func(t *testing.T) {
-			p := &closeCountProvider{}
-			w := Config{Provider: wrappingProvider{Provider: p, extra: extra}}.New()
-			_ = w.Close()
-			if n := p.closes.Load(); n != 1 {
-				t.Fatalf("provider closed %v times, want 1", n)
-			}
-		})
+		for n := 1; n <= 2; n++ {
+			t.Run(fmt.Sprintf("%v/%v worlds", name, n), func(t *testing.T) {
+				p := &closeCountProvider{NopProvider: NopProvider{Set: defaultSettings()}}
+				worlds := make([]*World, n)
+				for i := range worlds {
+					worlds[i] = Config{Provider: wrappingProvider{Provider: p, extra: extra}}.New()
+				}
+				for i, w := range worlds {
+					if closes := p.closes.Load(); closes != 0 {
+						t.Fatalf("provider closed after %v of %v worlds", i, n)
+					}
+					_ = w.Close()
+				}
+				if closes := p.closes.Load(); closes != 1 {
+					t.Fatalf("provider closed %v times, want 1", closes)
+				}
+			})
+		}
 	}
 }
 

@@ -63,49 +63,45 @@ func (NopProvider) LoadPlayerSpawnPosition(uuid.UUID) (cube.Pos, bool, error) {
 func (NopProvider) SavePlayerSpawnPosition(uuid.UUID, cube.Pos) error { return nil }
 func (NopProvider) Close() error                                      { return nil }
 
-// providerUsers counts the open Worlds using each Provider.
+// providerUsers counts the open Worlds using each Provider, indexed by the key
+// of their lockedProvider.
 var (
 	providerUsersMu sync.Mutex
-	providerUsers   = make(map[Provider]int)
+	providerUsers   = make(map[any]int)
 )
-
-// acquireProvider registers a World as a user of p.
-func acquireProvider(p Provider) {
-	if !reflect.ValueOf(p).Comparable() {
-		return
-	}
-	providerUsersMu.Lock()
-	defer providerUsersMu.Unlock()
-	providerUsers[p]++
-}
-
-// releaseProvider removes a World as a user of p and returns whether p has no
-// users left. Providers that cannot be compared are never considered shared.
-func releaseProvider(p Provider) bool {
-	if !reflect.ValueOf(p).Comparable() {
-		return true
-	}
-	providerUsersMu.Lock()
-	defer providerUsersMu.Unlock()
-	if providerUsers[p]--; providerUsers[p] > 0 {
-		return false
-	}
-	delete(providerUsers, p)
-	return true
-}
 
 // lockedProvider wraps the Provider of a single World, serialising all calls
 // for providers that are not safe for concurrent use.
 type lockedProvider struct {
-	mu sync.Mutex
-	p  Provider
+	mu  sync.Mutex
+	p   Provider
+	key any // Identifies p in providerUsers.
 }
 
 // newLockedProvider wraps p and registers its World as a user of p until the
-// lockedProvider is closed.
-func newLockedProvider(p Provider) *lockedProvider {
-	acquireProvider(p)
-	return &lockedProvider{p: p}
+// lockedProvider is closed. s must be the Settings that the World got from p:
+// they identify p if it cannot be compared.
+func newLockedProvider(p Provider, s *Settings) *lockedProvider {
+	l := &lockedProvider{p: p, key: s}
+	if reflect.ValueOf(p).Comparable() {
+		l.key = p
+	}
+	providerUsersMu.Lock()
+	defer providerUsersMu.Unlock()
+	providerUsers[l.key]++
+	return l
+}
+
+// release removes the World as a user of the wrapped Provider and returns
+// whether it has no users left.
+func (l *lockedProvider) release() bool {
+	providerUsersMu.Lock()
+	defer providerUsersMu.Unlock()
+	if providerUsers[l.key]--; providerUsers[l.key] > 0 {
+		return false
+	}
+	delete(providerUsers, l.key)
+	return true
 }
 
 func (l *lockedProvider) Settings() *Settings {
@@ -148,7 +144,7 @@ func (l *lockedProvider) StoreColumn(pos ChunkPos, dim Dimension, col *chunk.Col
 func (l *lockedProvider) Close() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if !releaseProvider(l.p) {
+	if !l.release() {
 		return nil
 	}
 	return l.p.Close()

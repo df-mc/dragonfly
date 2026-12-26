@@ -31,6 +31,7 @@ type Config struct {
 	// data. If set to nil, the Provider used will be NopProvider, which does
 	// not store any data to disk.
 	// A Provider used by multiple Worlds is closed by the last of them to close.
+	// Worlds sharing a database should therefore be passed the same Provider.
 	Provider Provider
 	// Generator is the Generator implementation used to generate new areas of
 	// the World. If set to nil, the Generator used will be NopGenerator, which
@@ -142,7 +143,7 @@ func (conf Config) New() *World {
 	// Serialise Provider calls (made by both the owner and the chunk load workers)
 	// and, with a single worker, Generator calls, for implementations that aren't
 	// concurrency-safe.
-	conf.Provider = newLockedProvider(conf.Provider)
+	conf.Provider = newLockedProvider(conf.Provider, s)
 	if conf.ChunkLoadWorkers == 1 {
 		conf.Generator = &lockedGenerator{g: conf.Generator}
 	}

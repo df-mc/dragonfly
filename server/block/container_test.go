@@ -51,6 +51,33 @@ func TestFurnaceSurvivesViewerPanic(t *testing.T) {
 	}
 }
 
+// TestFurnaceKeepsSlotsChangedByViewer ensures a viewer may take the product
+// when shown that smelting finished.
+func TestFurnaceKeepsSlotsChangedByViewer(t *testing.T) {
+	f := block.Furnace{}.DecodeNBT(map[string]any{"CookTime": int16(199)}).(block.Furnace)
+	inv := f.Inventory(nil, cube.Pos{})
+	_ = inv.SetItem(0, item.NewStack(block.Sand{}, 1))
+	_ = inv.SetItem(1, item.NewStack(item.Coal{}, 1))
+
+	var taken item.Stack
+	f.AddViewer(&containerViewer{progress: func() {
+		taken, _ = inv.Item(2)
+		_ = inv.SetItem(2, item.Stack{})
+	}}, nil, cube.Pos{})
+	w := world.Config{Synchronous: true}.New()
+	finishes(t, func() {
+		w.Do(func(tx *world.Tx) { f.Tick(0, cube.Pos{}, tx) })
+	})
+	_ = w.Close()
+
+	if want := item.NewStack(block.Glass{}, 1); !taken.Equal(want) {
+		t.Errorf("viewer took %v, want %v", taken, want)
+	}
+	if !inv.Empty() {
+		t.Errorf("inventory = %v after taking the product, want it to be empty", inv)
+	}
+}
+
 // TestViewersMayCallContainer ensures viewers may use a container that shows
 // them its progress.
 func TestViewersMayCallContainer(t *testing.T) {
@@ -72,7 +99,7 @@ func TestViewersMayCallContainer(t *testing.T) {
 }
 
 // TestBrewingStandUsableInSoundHandler ensures the stand is unlocked and holds
-// its new items by the time a Handler learns that brewing finished.
+// its new items by the time viewers and Handlers learn that brewing finished.
 func TestBrewingStandUsableInSoundHandler(t *testing.T) {
 	recipe.Register(recipe.NewPotion(
 		item.NewStack(item.Potion{Type: potion.Water()}, 1), item.NewStack(block.NetherWart{}, 1),
@@ -87,7 +114,8 @@ func TestBrewingStandUsableInSoundHandler(t *testing.T) {
 	_ = inv.SetItem(0, item.NewStack(block.NetherWart{}, 1))
 	_ = inv.SetItem(1, item.NewStack(item.Potion{Type: potion.Water()}, 1))
 
-	var brewed item.Stack
+	var viewed, brewed item.Stack
+	stand.AddViewer(&containerViewer{progress: func() { viewed, _ = inv.Item(1) }}, nil, cube.Pos{})
 	w.Handle(soundHandler{f: func(s world.Sound) {
 		if _, ok := s.(sound.PotionBrewed); ok {
 			stand.Duration()
@@ -99,8 +127,8 @@ func TestBrewingStandUsableInSoundHandler(t *testing.T) {
 	})
 	// Not deferred: closing hangs as well if the stand is still locked.
 	_ = w.Close()
-	if brewed.Item() != (item.Potion{Type: potion.Awkward()}) {
-		t.Fatalf("potion in sound handler = %v, want an awkward potion", brewed)
+	if want := (item.Potion{Type: potion.Awkward()}); viewed.Item() != want || brewed.Item() != want {
+		t.Fatalf("potion shown to viewer = %v, in sound handler = %v, want awkward potions", viewed, brewed)
 	}
 }
 

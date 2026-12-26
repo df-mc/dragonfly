@@ -35,6 +35,37 @@ func TestMessagesSentOneAtATime(t *testing.T) {
 	}
 }
 
+// busySubscriber uses its Chat while its UUID is requested, standing in for one
+// that waits on a mutex held by a user of the Chat.
+type busySubscriber struct {
+	countingSubscriber
+	chat *Chat
+}
+
+func (s *busySubscriber) UUID() uuid.UUID {
+	s.chat.Subscribed(&s.countingSubscriber)
+	return uuid.Nil
+}
+
+// TestChatUnlockedWhileRequestingUUID covers a Subscriber with an UUID method
+// that may block on other users of the Chat.
+func TestChatUnlockedWhileRequestingUUID(t *testing.T) {
+	c := New()
+	s := &busySubscriber{chat: c}
+	done := make(chan struct{})
+	go func() {
+		c.Subscribe(s)
+		c.Subscribed(s)
+		c.Unsubscribe(s)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("chat deadlocked")
+	}
+}
+
 // TestSubscriberMayUnsubscribeWhenMessaged covers a Subscriber calling back
 // into the Chat that is messaging it.
 func TestSubscriberMayUnsubscribeWhenMessaged(t *testing.T) {
