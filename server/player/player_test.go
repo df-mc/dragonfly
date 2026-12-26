@@ -30,9 +30,10 @@ func TestListedPlayerSkin(t *testing.T) {
 		return conn, s, h
 	}
 	_, _, h := join()
+	_, _, copied := join()
 	conn, viewer, _ := join()
 
-	w.Do(func(tx *world.Tx) {
+	err := w.Do(func(tx *world.Tx) {
 		p := tx.AddEntity(h).(*Player)
 		defer tx.RemoveEntity(p)
 
@@ -55,7 +56,22 @@ func TestListedPlayerSkin(t *testing.T) {
 				t.Fatalf("expected the changed skin to be sent once, got %v", len(skins))
 			}
 		}
-	})
+
+		// An NPC with the UUID of a listed player replaces the skin of that player.
+		npc := world.EntitySpawnOpts{ID: copied.UUID()}.New(Type, Config{UUID: copied.UUID(), Skin: changed})
+		for _, h := range []*world.EntityHandle{npc, copied} {
+			p := tx.AddEntity(h).(*Player)
+			defer tx.RemoveEntity(p)
+
+			viewer.ViewEntity(p)
+			if skins := conn.skins(viewer); len(skins) != 1 || skins[0].Skin.SkinData[0] != p.Skin().Pix[0] {
+				t.Fatalf("expected the skin of an entity with a shared UUID to be sent once, got %v", len(skins))
+			}
+		}
+	}).Err()
+	if err != nil {
+		t.Fatal(err)
+	}
 }
 
 // testConn is a session.Conn that records the packets written to it.

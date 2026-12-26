@@ -258,7 +258,8 @@ func (conf Config) New(conn Conn) *Session {
 }
 
 // SetHandle sets the world.EntityHandle of the Session and attaches a skin to
-// other players on join.
+// other players on join. The skin must be the one that the handle was created
+// with.
 func (s *Session) SetHandle(handle *world.EntityHandle, skin skin.Skin) {
 	s.ent = handle
 	s.entityRuntimeIDs[handle] = selfEntityRuntimeID

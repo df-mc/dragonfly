@@ -2,6 +2,7 @@ package world
 
 import (
 	"context"
+	"math"
 	"slices"
 	"sync/atomic"
 	"testing"
@@ -151,12 +152,12 @@ func TestSynchronousAdvanceTickTicksViewerlessBlockEntities(t *testing.T) {
 // then z, for radii within and beyond the cached load order.
 func TestLoaderLoadOrder(t *testing.T) {
 	centre, pending := ChunkPos{-3, 5}, ChunkPos{-2, 5}
-	for _, r := range []int{-1, 0, 1, 16, maxCachedRadius, maxCachedRadius + 1} {
+	for _, r := range []int{math.MinInt, math.MinInt + 2, -1, 0, 1, 16, maxCachedRadius, maxCachedRadius + 1} {
 		l := &Loader{r: r, pos: centre, loaded: map[ChunkPos]*Column{centre: nil}, pending: map[ChunkPos]struct{}{pending: {}}}
 		l.populateLoadQueue()
 
 		var want []ChunkPos
-		for dist := range int32(r + 1) {
+		for dist := int32(0); int(dist) <= r; dist++ {
 			for x := centre[0] - dist; x <= centre[0]+dist; x++ {
 				for z := centre[1] - dist; z <= centre[1]+dist; z++ {
 					if pos := (ChunkPos{x, z}); chunkDistance(pos, centre) == dist && pos != centre && pos != pending {
@@ -168,6 +169,31 @@ func TestLoaderLoadOrder(t *testing.T) {
 		if !slices.Equal(l.loadQueue, want) {
 			t.Fatalf("radius %v: load queue does not match expected order", r)
 		}
+	}
+}
+
+// TestLoaderRequeue verifies that a chunk that failed to load is queued again at
+// the back of a full load queue without growing it.
+func TestLoaderRequeue(t *testing.T) {
+	w := Config{Synchronous: true}.New()
+	defer w.Close()
+
+	l := NewLoader(1, w, NopViewer{})
+	l.loadQueue = slices.Clip(l.loadQueue)
+	n, failed := len(l.loadQueue), l.loadQueue[0]
+	want := append(slices.Clone(l.loadQueue[1:]), failed)
+
+	l.loadHead = 1
+	l.queueLoad(want[0])
+	l.queueLoad(failed)
+	if got := l.loadQueue[l.loadHead:]; !slices.Equal(got, want) || cap(l.loadQueue) != n {
+		t.Fatalf("expected load queue %v, got %v", want, got)
+	}
+	if err := w.Do(func(tx *Tx) { l.Load(tx, n) }).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if len(l.loaded) != n || len(l.loadQueue) != 0 || l.loadHead != 0 {
+		t.Fatalf("expected all %v chunks to be loaded, got %v", n, len(l.loaded))
 	}
 }
 

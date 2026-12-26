@@ -1349,9 +1349,10 @@ func (s *Session) ViewEmote(player world.Entity, emote uuid.UUID) {
 // ViewSkin ...
 func (s *Session) ViewSkin(e world.Entity) {
 	if v, ok := e.(Controllable); ok {
-		if e.H() == s.ent {
-			// Players always view their own skin changes.
-			s.skinChanged.Store(true)
+		// Clients store skins by UUID, so this replaces the skin sent for a listed player
+		// even if e is another entity with the same UUID.
+		if listed, ok := s.list().lookup(v.UUID()); ok {
+			listed.skinChanged.Store(true)
 		}
 		s.writePacket(&packet.PlayerSkin{
 			UUID: v.UUID(),

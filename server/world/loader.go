@@ -20,6 +20,7 @@ type Loader struct {
 	mu        sync.RWMutex
 	pos       ChunkPos
 	loadQueue []ChunkPos
+	loadHead  int // Index of the next chunk to load in loadQueue.
 	loaded    map[ChunkPos]*Column
 	pending   map[ChunkPos]struct{}
 
@@ -107,17 +108,18 @@ func (l *Loader) Load(tx *Tx, n int) {
 			l.mu.Unlock()
 			return
 		}
-		if len(l.loadQueue) == 0 {
+		if l.loadHead >= len(l.loadQueue) {
 			l.mu.Unlock()
 			break
 		}
-		pos := l.loadQueue[0]
+		pos := l.loadQueue[l.loadHead]
 		w := tx.World()
 		l.pending[pos] = struct{}{}
 
-		// Shift the first element from the load queue off so that we can take a new one during the next
-		// iteration. Deleting it instead of reslicing keeps the capacity of the queue.
-		l.loadQueue = slices.Delete(l.loadQueue, 0, 1)
+		// Advance the head instead of reslicing the load queue, so that its full capacity can be reused.
+		if l.loadHead++; l.loadHead == len(l.loadQueue) {
+			l.loadQueue, l.loadHead = l.loadQueue[:0], 0
+		}
 		l.mu.Unlock()
 
 		if !w.loadChunkAsync(tx, pos, func(tx2 *Tx, col *Column) {
@@ -207,7 +209,7 @@ func (l *Loader) evictUnused(tx *Tx) {
 
 // withinLoadRadius checks if a chunk position is within the Loader's radius.
 func (l *Loader) withinLoadRadius(pos ChunkPos) bool {
-	return chunkDistance(pos, l.pos) <= int32(l.r)
+	return int(chunkDistance(pos, l.pos)) <= l.r
 }
 
 // chunkDistance returns the rounded distance between two chunk positions.
@@ -228,10 +230,15 @@ func (l *Loader) queueLoad(pos ChunkPos) {
 	if _, ok := l.pending[pos]; ok {
 		return
 	}
-	for _, queued := range l.loadQueue {
+	for _, queued := range l.loadQueue[l.loadHead:] {
 		if queued == pos {
 			return
 		}
+	}
+	if l.loadHead > 0 && len(l.loadQueue) == cap(l.loadQueue) {
+		// Reclaim the space in front of the head instead of growing the queue.
+		n := copy(l.loadQueue, l.loadQueue[l.loadHead:])
+		l.loadQueue, l.loadHead = l.loadQueue[:n], 0
 	}
 	l.loadQueue = append(l.loadQueue, pos)
 }
@@ -240,7 +247,7 @@ func (l *Loader) queueLoad(pos ChunkPos) {
 // which chunks around the position the loader is now in should be loaded. Chunks are ordered to be loaded
 // from the middle outwards.
 func (l *Loader) populateLoadQueue() {
-	l.loadQueue = l.loadQueue[:0]
+	l.loadQueue, l.loadHead = l.loadQueue[:0], 0
 	for _, offset := range loadOrder(l.r) {
 		pos := ChunkPos{l.pos[0] + offset[0], l.pos[1] + offset[1]}
 		if _, ok := l.loaded[pos]; ok {
@@ -266,6 +273,9 @@ var cachedLoadOrder = sync.OnceValue(func() []ChunkPos {
 // loadOrder returns the offsets of all chunks within radius r of a centre chunk, ordered from the middle
 // outwards. The slice returned may be shared and must not be modified.
 func loadOrder(r int) []ChunkPos {
+	if r < 0 {
+		return nil
+	}
 	if r > maxCachedRadius {
 		return newLoadOrder(r)
 	}
@@ -279,6 +289,8 @@ func loadOrder(r int) []ChunkPos {
 
 // newLoadOrder creates the load order for radius r. Offsets at an equal distance are ordered by x, then z.
 func newLoadOrder(r int) []ChunkPos {
+	// The order for a larger radius would not fit in memory, but r must not overflow an int32 below.
+	r = min(r, math.MaxInt16)
 	byDistance := make([][]ChunkPos, r+1)
 	for x := -r; x <= r; x++ {
 		for z := -r; z <= r; z++ {
