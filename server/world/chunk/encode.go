@@ -2,6 +2,7 @@ package chunk
 
 import (
 	"bytes"
+	"encoding/binary"
 	"sync"
 )
 
@@ -99,12 +100,11 @@ func encodePalettedStorage(buf *bytes.Buffer, storage, previous *PalettedStorage
 		_, _ = buf.Write([]byte{0x7f<<1 | e.network()})
 		return
 	}
-	b := make([]byte, len(storage.indices)*4+1)
-	b[0] = byte(storage.bitsPerIndex<<1) | e.network()
-
-	for i, v := range storage.indices {
-		// Explicitly don't use the binary package to greatly improve performance of writing the uint32s.
-		b[i*4+1], b[i*4+2], b[i*4+3], b[i*4+4] = byte(v), byte(v>>8), byte(v>>16), byte(v>>24)
+	// Append directly to the spare capacity of the buffer to avoid allocating a temporary slice.
+	buf.Grow(len(storage.indices)*uint32ByteSize + 1)
+	b := append(buf.AvailableBuffer(), byte(storage.bitsPerIndex<<1)|e.network())
+	for _, v := range storage.indices {
+		b = binary.LittleEndian.AppendUint32(b, v)
 	}
 	_, _ = buf.Write(b)
 
