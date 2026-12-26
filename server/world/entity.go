@@ -175,6 +175,12 @@ func (e *EntityHandle) Closed() bool {
 	}
 }
 
+// BindingVersion returns a number that changes every time the entity is removed
+// from its World, even if it is added back to the same World afterwards.
+func (e *EntityHandle) BindingVersion() uint64 {
+	return e.worldVersion.Load()
+}
+
 // Close closes the EntityHandle. Any subsequently scheduled work will fail
 // with ErrEntityClosed without the transaction function being called. Close
 // always returns nil.
