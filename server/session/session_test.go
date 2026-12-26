@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"math"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -298,21 +299,29 @@ func (h *clickHandler) HandleItemUseOnBlock(_ *player.Context, _ cube.Pos, _ cub
 	h.clicks = append(h.clicks, clickPos)
 }
 
-// TestClickedPositionValidation verifies that only click positions within a block are used.
+// TestClickedPositionValidation verifies that click positions are clamped to the block clicked, and that NaN and infinite
+// ones are not used.
 func TestClickedPositionValidation(t *testing.T) {
 	c, h := newTestClient(t, false, block.Stone{}), &clickHandler{}
 	c.do(func(_ *world.Tx, p *player.Player) { p.Handle(h) })
 
 	nan, inf := float32(math.NaN()), float32(math.Inf(1))
-	for _, clickPos := range []mgl32.Vec3{{nan, 1, 0}, {0, inf, 0}, {0, 1, -inf}, {1e30, 1, 0}, {0, -5, 0}} {
-		c.click(clickedPos, clickPos)
+	for _, clickPos := range []mgl32.Vec3{
+		{nan, 1, 0}, {0, inf, 0}, {0, 1, -inf},
+		// Holding the button to build a row of stairs keeps positions relative to the first block clicked.
+		{0.5, 0.75, 1}, {0.5, 0.75, 0}, {0.5, 0.75, -1}, {0.5, 0.75, -2},
+		// An open shulker box extends half a block beyond its own.
+		{0.5, 1.5, -0.5},
+		{1e30, 1, 0},
+	} {
+		if !c.click(clickedPos, clickPos) {
+			t.Fatalf("click at %v closed the session", clickPos)
+		}
 	}
-	// Rounding can put a legitimate click just outside the block.
-	c.click(clickedPos, mgl32.Vec3{0.5, 1.00001, -0.00001})
-
+	expected := []mgl64.Vec3{{0.5, 0.75, 1}, {0.5, 0.75, 0}, {0.5, 0.75, 0}, {0.5, 0.75, 0}, {0.5, 1, 0}, {1, 1, 0}}
 	c.do(func(*world.Tx, *player.Player) {
-		if len(h.clicks) != 1 || h.clicks[0] != (mgl64.Vec3{0.5, 1, 0}) {
-			t.Errorf("expected a single click at the edge of the block, got %v", h.clicks)
+		if !slices.Equal(h.clicks, expected) {
+			t.Errorf("expected clicks %v, got %v", expected, h.clicks)
 		}
 	})
 }
@@ -359,16 +368,20 @@ func TestPendingBlobLimit(t *testing.T) {
 	for _, acknowledge := range []bool{true, false} {
 		c := newTestClient(t, true, block.Stone{})
 		req, connected := c.waitForChunk(), true
+		c.do(func(tx *world.Tx, _ *player.Player) { tx.SetBlock(cube.Pos{0, 20, 0}, block.Dirt{}, nil) })
+		req.Offsets = append(req.Offsets, protocol.SubChunkOffset{0, 1, 0})
 		for i := 0; i < 300 && connected; i++ {
 			var entries []protocol.SubChunkEntry
 			if entries, connected = c.subChunks(req); !connected || !acknowledge {
 				continue
 			}
-			hash, ok := entries[0].BlobHash.Value()
-			if !ok {
-				t.Fatal("sub-chunk was sent without blob hash")
+			for _, entry := range entries {
+				hash, ok := entry.BlobHash.Value()
+				if !ok {
+					t.Fatal("sub-chunk was sent without blob hash")
+				}
+				_, connected = c.send(&packet.ClientCacheBlobStatus{HitHashes: []uint64{hash, 1, 2, 3}})
 			}
-			_, connected = c.send(&packet.ClientCacheBlobStatus{HitHashes: []uint64{hash, 1, 2, 3}})
 		}
 		if connected != acknowledge {
 			t.Errorf("acknowledge=%v: expected connected=%v, got %v", acknowledge, acknowledge, connected)
@@ -389,9 +402,9 @@ func (c *testClient) craftCreative(n int) *packet.ItemStackRequest {
 }
 
 // TestItemStackRequestFlood verifies that the UI inventory is not resent for every action, and that the number of
-// requests for which changes are cached is limited.
+// requests for which changes are cached is limited until the client acknowledges them.
 func TestItemStackRequestFlood(t *testing.T) {
-	c, responses := newTestClient(t, false, block.Stone{}), map[uint8]int{}
+	c, responses, lastID := newTestClient(t, false, block.Stone{}), map[uint8]int{}, int32(0)
 	// The UI inventory is sent once when spawning.
 	c.send(&packet.Animate{})
 	for range 3 {
@@ -403,13 +416,26 @@ func TestItemStackRequestFlood(t *testing.T) {
 			responses[status] += n
 		}
 		for _, pk := range pks {
-			if pk, ok := pk.(*packet.InventoryContent); ok && pk.WindowID == protocol.WindowIDUI {
-				t.Fatal("UI inventory was resent during an item stack request")
+			switch pk := pk.(type) {
+			case *packet.InventoryContent:
+				if pk.WindowID == protocol.WindowIDUI {
+					t.Fatal("UI inventory was resent during an item stack request")
+				}
+			case *packet.ItemStackResponse:
+				if resp := pk.Responses[0]; resp.Status == protocol.ItemStackResponseStatusOK {
+					lastID = resp.ContainerInfo[0].SlotInfo[0].StackNetworkID
+				}
 			}
 		}
 	}
 	if ok, rejected := responses[protocol.ItemStackResponseStatusOK], responses[protocol.ItemStackResponseStatusError]; ok != 256 || rejected != 44 {
 		t.Errorf("expected 256 accepted and 44 rejected requests, got %v and %v", ok, rejected)
+	}
+
+	take := c.takeResult(5).(*protocol.TakeStackRequestAction)
+	take.Source.StackNetworkID = lastID
+	if !c.requestStacks(nil, take) {
+		t.Error("request that acknowledges all earlier changes was rejected")
 	}
 }
 
@@ -465,6 +491,7 @@ func TestInvalidPacketsCloseSession(t *testing.T) {
 		"skin geometry too large": {pk: skinWith(func(sk *protocol.Skin) {
 			sk.SkinGeometry = []byte(`{"a":"` + strings.Repeat("a", 1<<20) + `"}`)
 		})},
+		"skin ID too long": {pk: skinWith(func(sk *protocol.Skin) { sk.FullID = strings.Repeat("a", 513) })},
 		"too many skin animations": {pk: skinWith(func(sk *protocol.Skin) {
 			sk.Animations = make([]protocol.SkinAnimation, 17)
 			for i := range sk.Animations {
@@ -499,11 +526,23 @@ func skinPacket(id string) *packet.PlayerSkin {
 	}}
 }
 
-// TestSkinChangeRateLimit verifies that a client cannot broadcast a new skin with every packet.
+// TestSkinChangeRateLimit verifies that a client cannot broadcast a new skin with every packet, and that it gets back
+// the skin that others see only once.
 func TestSkinChangeRateLimit(t *testing.T) {
 	c := newTestClient(t, false, block.Stone{})
 	c.send(skinPacket("first"))
-	c.send(skinPacket("second"))
+	for i, expected := range [][]string{{"first"}, nil} {
+		var resent []string
+		pks, _ := c.send(skinPacket("second"))
+		for _, pk := range pks {
+			if pk, ok := pk.(*packet.PlayerSkin); ok {
+				resent = append(resent, pk.Skin.FullID)
+			}
+		}
+		if !slices.Equal(resent, expected) {
+			t.Errorf("rejected change %v: expected skins %v to be resent, got %v", i, expected, resent)
+		}
+	}
 	c.do(func(_ *world.Tx, p *player.Player) {
 		if id := p.Skin().FullID; id != "first" {
 			t.Errorf("expected only the first skin to be applied, got %q", id)
@@ -526,7 +565,10 @@ func TestSignedBookAuthor(t *testing.T) {
 // TestChunkRadiusLowerBound verifies that a client cannot request a negative chunk radius.
 func TestChunkRadiusLowerBound(t *testing.T) {
 	c := newTestClient(t, false, block.Stone{})
-	pks, _ := c.send(&packet.RequestChunkRadius{ChunkRadius: -5})
+	pks, ok := c.send(&packet.RequestChunkRadius{ChunkRadius: -5})
+	if !ok {
+		t.Fatal("chunk radius request closed the session")
+	}
 	if pk := pks[len(pks)-1].(*packet.ChunkRadiusUpdated); pk.ChunkRadius != 1 {
 		t.Errorf("expected chunk radius 1, got %v", pk.ChunkRadius)
 	}
@@ -547,6 +589,15 @@ func TestAnvilNameValidation(t *testing.T) {
 	}
 	if !c.requestStacks([]string{strings.Repeat("龍", 50)}, rename) {
 		t.Error("item could not be renamed to a valid name")
+	}
+
+	// The client sends the current name of an item, which may have been set by the server.
+	name := strings.Repeat("a", 60)
+	if !c.requestStacks(nil, c.place(2, item.NewStack(item.Stick{}, 1).WithCustomName(name), protocol.ContainerAnvilInput, 1)) {
+		t.Fatal("could not place item in anvil")
+	}
+	if !c.requestStacks([]string{name}, rename) {
+		t.Error("item with a long name could not be used in an anvil")
 	}
 }
 

@@ -1152,6 +1152,8 @@ const (
 	maxSkinGeometrySize = 1 << 20
 	// maxSkinAnimations is the number of animations in a skin. Clients generally send at most one of each type.
 	maxSkinAnimations = 16
+	// maxSkinIDSize is the size in bytes of the full ID of a skin, which is usually made up of a few UUIDs.
+	maxSkinIDSize = 512
 )
 
 // verifySkinSize returns an error if the skin is too large to be sent to all viewers of a player, or if the dimensions
@@ -1159,6 +1161,9 @@ const (
 func verifySkinSize(sk protocol.Skin) error {
 	if n := len(sk.SkinGeometry) + len(sk.SkinResourcePatch); n > maxSkinGeometrySize {
 		return fmt.Errorf("skin geometry of %v bytes is too large", n)
+	}
+	if len(sk.FullID) > maxSkinIDSize {
+		return fmt.Errorf("skin ID of %v bytes is too large", len(sk.FullID))
 	}
 	if len(sk.Animations) > maxSkinAnimations {
 		return fmt.Errorf("skin has too many animations: %v", len(sk.Animations))
@@ -1171,7 +1176,7 @@ func verifySkinSize(sk protocol.Skin) error {
 	var total int
 	for _, img := range images {
 		// Gophertunnel compares these as uint32, so dimensions that overflow would lead to huge allocations.
-		if uint64(img.ImageWidth)*uint64(img.ImageHeight) != uint64(len(img.ImageData)/4) {
+		if len(img.ImageData)%4 != 0 || uint64(img.ImageWidth)*uint64(img.ImageHeight) != uint64(len(img.ImageData)/4) {
 			return fmt.Errorf("skin image of %v bytes does not match dimensions %vx%v", len(img.ImageData), img.ImageWidth, img.ImageHeight)
 		}
 		total += len(img.ImageData)

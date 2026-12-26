@@ -97,7 +97,7 @@ func (h *ItemStackRequestHandler) handleRequest(req protocol.ItemStackRequest, s
 		h.ignoreDestroy = false
 	}()
 
-	if err = h.verifyResponseChanges(req.RequestID); err != nil {
+	if err = h.verifyResponseChanges(req, s, tx); err != nil {
 		return err
 	}
 
@@ -290,11 +290,7 @@ func (h *ItemStackRequestHandler) handleDrop(a *protocol.DropStackRequestAction,
 // handleMineBlock handles the action associated with a block being mined by the player. This seems to be a workaround
 // by Mojang to deal with the durability changes client-side.
 func (h *ItemStackRequestHandler) handleMineBlock(a *protocol.MineBlockStackRequestAction, s *Session, tx *world.Tx) error {
-	slot := protocol.StackRequestSlotInfo{
-		Container:      protocol.FullContainerName{ContainerID: protocol.ContainerInventory},
-		Slot:           byte(a.HotbarSlot),
-		StackNetworkID: a.StackNetworkID,
-	}
+	slot := mineBlockSlot(a)
 	if err := h.verifySlot(slot, s, tx); err != nil {
 		return err
 	}
@@ -409,17 +405,66 @@ func (h *ItemStackRequestHandler) tryAcknowledgeChanges(s *Session, tx *world.Tx
 	return nil
 }
 
-// verifyResponseChanges returns an error if the slot changes of a request with the ID passed cannot be cached because
-// too many requests are still unacknowledged.
-func (h *ItemStackRequestHandler) verifyResponseChanges(id int32) error {
-	if _, ok := h.responseChanges[id]; ok || len(h.responseChanges) < maxResponseChanges {
+// verifyResponseChanges returns an error if the slot changes of the request passed cannot be cached because too many
+// requests are still unacknowledged, not counting those acknowledged by the request itself.
+func (h *ItemStackRequestHandler) verifyResponseChanges(req protocol.ItemStackRequest, s *Session, tx *world.Tx) error {
+	if _, ok := h.responseChanges[req.RequestID]; ok || len(h.responseChanges) < maxResponseChanges {
 		return nil
 	}
-	h.removeResponseChanges(func(*inventory.Inventory, byte) bool { return false })
+
+	type changedSlot struct {
+		inv  *inventory.Inventory
+		slot byte
+	}
+	acknowledged := make(map[changedSlot]bool)
+	for _, action := range req.Actions {
+		for _, slot := range actionSlots(action) {
+			inv, ok := s.invByID(int32(slot.Container.ContainerID), tx)
+			if !ok {
+				continue
+			}
+			// Only the first action on a slot counts, as the others are based on changes made by this request.
+			changed := changedSlot{inv: inv, slot: slot.Slot}
+			if _, ok := acknowledged[changed]; !ok {
+				acknowledged[changed] = slot.StackNetworkID >= 0
+			}
+		}
+	}
+	h.removeResponseChanges(func(inv *inventory.Inventory, slot byte) bool {
+		return acknowledged[changedSlot{inv: inv, slot: slot}]
+	})
 	if len(h.responseChanges) >= maxResponseChanges {
 		return fmt.Errorf("too many unacknowledged request slot changes")
 	}
 	return nil
+}
+
+// actionSlots returns the slots for which the action passed holds the stack network ID known by the client.
+func actionSlots(action protocol.StackRequestAction) []protocol.StackRequestSlotInfo {
+	switch a := action.(type) {
+	case *protocol.TakeStackRequestAction:
+		return []protocol.StackRequestSlotInfo{a.Source, a.Destination}
+	case *protocol.PlaceStackRequestAction:
+		return []protocol.StackRequestSlotInfo{a.Source, a.Destination}
+	case *protocol.SwapStackRequestAction:
+		return []protocol.StackRequestSlotInfo{a.Source, a.Destination}
+	case *protocol.DropStackRequestAction:
+		return []protocol.StackRequestSlotInfo{a.Source}
+	case *protocol.DestroyStackRequestAction:
+		return []protocol.StackRequestSlotInfo{a.Source}
+	case *protocol.MineBlockStackRequestAction:
+		return []protocol.StackRequestSlotInfo{mineBlockSlot(a)}
+	}
+	return nil
+}
+
+// mineBlockSlot returns the hotbar slot that a MineBlock stack request action concerns.
+func mineBlockSlot(a *protocol.MineBlockStackRequestAction) protocol.StackRequestSlotInfo {
+	return protocol.StackRequestSlotInfo{
+		Container:      protocol.FullContainerName{ContainerID: protocol.ContainerInventory},
+		Slot:           byte(a.HotbarSlot),
+		StackNetworkID: a.StackNetworkID,
+	}
 }
 
 // removeResponseChanges removes all cached response changes that have expired or for which acknowledged returns true.

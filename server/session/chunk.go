@@ -144,12 +144,12 @@ func (s *Session) subChunkEntry(offset protocol.SubChunkOffset, ind int16, col *
 		Offset:              offset,
 	}
 	if s.conn.ClientCacheEnabled() {
-		hash := xxhash.Sum64(serialisedSubChunk)
-		s.trackBlob(hash, serialisedSubChunk)
-		transaction[hash] = struct{}{}
+		if hash := xxhash.Sum64(serialisedSubChunk); s.trackBlob(hash, serialisedSubChunk) {
+			transaction[hash] = struct{}{}
 
-		entry.BlobHash = protocol.Option(hash)
-		entry.RawPayload = protocol.Option(blockEntityBuf.Bytes())
+			entry.BlobHash = protocol.Option(hash)
+			entry.RawPayload = protocol.Option(blockEntityBuf.Bytes())
+		}
 	}
 	return entry
 }
@@ -165,18 +165,18 @@ func (s *Session) dimensionID(dim world.Dimension) int32 {
 func (s *Session) sendBlobHashes(pos world.ChunkPos, dim world.Dimension, c *chunk.Chunk, blockEntities map[cube.Pos]world.Block) {
 	if subChunkRequests {
 		biomes := chunk.EncodeBiomes(c, chunk.NetworkEncoding)
-		hash := xxhash.Sum64(biomes)
-		s.trackBlob(hash, biomes)
-		s.writePacket(&packet.LevelChunk{
-			Dimension:     s.dimensionID(dim),
-			SubChunkCount: 0,
-			Position:      protocol.ChunkPos(pos),
-			SubChunkLimit: protocol.Option(int32(c.HighestFilledSubChunk())),
-			BlobHashes:    []uint64{hash},
-			RawPayload:    []byte{0},
-			CacheEnabled:  true,
-		})
-		return
+		if hash := xxhash.Sum64(biomes); s.trackBlob(hash, biomes) {
+			s.writePacket(&packet.LevelChunk{
+				Dimension:     s.dimensionID(dim),
+				SubChunkCount: 0,
+				Position:      protocol.ChunkPos(pos),
+				SubChunkLimit: protocol.Option(int32(c.HighestFilledSubChunk())),
+				BlobHashes:    []uint64{hash},
+				RawPayload:    []byte{0},
+				CacheEnabled:  true,
+			})
+			return
+		}
 	}
 
 	var (
@@ -274,9 +274,15 @@ func (s *Session) verifyPendingBlobs() bool {
 	return false
 }
 
-// trackBlob stores the given blob until the client sends its status.
-func (s *Session) trackBlob(hash uint64, blob []byte) {
+// trackBlob stores the given blob until the client sends its status. It returns false if the client has too many blobs
+// pending, in which case the data must be sent without a hash.
+func (s *Session) trackBlob(hash uint64, blob []byte) bool {
 	s.blobMu.Lock()
+	defer s.blobMu.Unlock()
+
+	if _, ok := s.blobs[hash]; !ok && len(s.blobs) >= maxPendingBlobs {
+		return false
+	}
 	s.blobs[hash] = blob
-	s.blobMu.Unlock()
+	return true
 }

@@ -34,14 +34,8 @@ func (h *ItemStackRequestHandler) handleCraftRecipeOptional(a *protocol.CraftRec
 	if !ok {
 		return fmt.Errorf("no anvil container opened")
 	}
-	if len(filterStrings) > 0 {
-		index := int(a.FilterStringIndex)
-		if index < 0 || index >= len(filterStrings) {
-			return fmt.Errorf("filter string index %v is out of bounds", a.FilterStringIndex)
-		}
-		if name := filterStrings[index]; !utf8.ValidString(name) || utf8.RuneCountInString(name) > maxAnvilNameLength {
-			return fmt.Errorf("item name must be valid UTF-8 of at most %v characters", maxAnvilNameLength)
-		}
+	if index := int(a.FilterStringIndex); len(filterStrings) > 0 && (index < 0 || index >= len(filterStrings)) {
+		return fmt.Errorf("filter string index %v is out of bounds", a.FilterStringIndex)
 	}
 
 	input, _ := h.itemInSlot(protocol.StackRequestSlotInfo{
@@ -50,6 +44,13 @@ func (h *ItemStackRequestHandler) handleCraftRecipeOptional(a *protocol.CraftRec
 	}, s, tx)
 	if input.Empty() {
 		return fmt.Errorf("no item in input input slot")
+	}
+	if len(filterStrings) > 0 {
+		// Names set by the server may exceed the limit and must not prevent the item from being repaired.
+		name := filterStrings[a.FilterStringIndex]
+		if name != input.CustomName() && (!utf8.ValidString(name) || utf8.RuneCountInString(name) > maxAnvilNameLength) {
+			return fmt.Errorf("item name must be valid UTF-8 of at most %v characters", maxAnvilNameLength)
+		}
 	}
 	material, _ := h.itemInSlot(protocol.StackRequestSlotInfo{
 		Container: protocol.FullContainerName{ContainerID: protocol.ContainerAnvilMaterial},

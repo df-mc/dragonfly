@@ -11,6 +11,7 @@ import (
 	"github.com/go-gl/mathgl/mgl64"
 	"github.com/sandertv/gophertunnel/minecraft/protocol"
 	"github.com/sandertv/gophertunnel/minecraft/protocol/packet"
+	"math"
 )
 
 // InventoryTransactionHandler handles the InventoryTransaction packet.
@@ -211,7 +212,7 @@ func (h *InventoryTransactionHandler) handleUseItemTransaction(data *protocol.Us
 	case protocol.UseItemActionClickBlock:
 		clickPos, ok := parseClickedPosition(data.ClickedPosition)
 		if !ok {
-			s.conf.Log.Debug("process packet: InventoryTransaction: clicked position is not within the block", "pos", fmt.Sprint(data.ClickedPosition))
+			s.conf.Log.Debug("process packet: InventoryTransaction: clicked position is not finite", "pos", fmt.Sprint(data.ClickedPosition))
 			return nil
 		}
 		c.UseItemOnBlock(pos, cube.Face(data.BlockFace), clickPos)
@@ -224,17 +225,15 @@ func (h *InventoryTransactionHandler) handleUseItemTransaction(data *protocol.Us
 }
 
 // parseClickedPosition converts a clicked position, relative to the block clicked, to a mgl64.Vec3 with values in the
-// range 0-1. It returns false if the position is not within the block.
+// range 0-1. It returns false if any of the values are NaN or infinite.
 func parseClickedPosition(pos mgl32.Vec3) (mgl64.Vec3, bool) {
-	// Rounding and shapes that slightly exceed their block can put a legitimate click just outside the block.
-	const tolerance = 0.1
-
 	clickPos := vec32To64(pos)
 	for i, v := range clickPos {
-		// This condition is also false for NaN.
-		if !(v >= -tolerance && v <= 1+tolerance) {
+		if math.IsNaN(v) || math.IsInf(v, 0) {
 			return mgl64.Vec3{}, false
 		}
+		// Positions outside the block are normal: While building a row, they stay relative to the first block clicked,
+		// and some blocks, such as open shulker boxes, are larger than one block.
 		clickPos[i] = mgl64.Clamp(v, 0, 1)
 	}
 	return clickPos, true
