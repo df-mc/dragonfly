@@ -2,7 +2,10 @@ package chunk
 
 import (
 	"bytes"
+	"encoding/binary"
 	"math"
+	"math/bits"
+	"sync"
 
 	"github.com/df-mc/dragonfly/server/block/cube"
 )
@@ -14,6 +17,7 @@ type lightArea struct {
 	c            []*Chunk
 	w            int
 	r            cube.Range
+	shift        uint // Number of bits an X or Z offset takes in a lightNode.
 }
 
 // lightQueue is a FIFO ring buffer used during light propagation.
@@ -24,18 +28,18 @@ type lightQueue struct {
 	size  int
 }
 
-// initialLightQueueCapacity is the starting size for light propagation queues. A lightNode is 48 bytes on
-// 64-bit platforms, so 1024 entries cost about 48 KiB. This avoids the first grow/copy for busier lighting
-// runs while keeping the queue transient and able to grow for larger chunks.
-const initialLightQueueCapacity = 1024
+const (
+	// initialLightQueueCapacity is the starting size of a lightQueue. It must be a power of two.
+	initialLightQueueCapacity = 1024
+	// maxPooledLightQueueCapacity is the size above which a lightQueue is dropped rather than pooled, so that a single
+	// unusually large run does not retain its memory.
+	maxPooledLightQueueCapacity = 1 << 16
+)
 
-// newLightQueue creates an empty queue sized to capacity (at least 1).
-func newLightQueue(capacity int) *lightQueue {
-	if capacity < 1 {
-		capacity = 1
-	}
-	return &lightQueue{nodes: make([]lightNode, capacity)}
-}
+// lightQueuePool holds empty lightQueues.
+var lightQueuePool = sync.Pool{New: func() any {
+	return &lightQueue{nodes: make([]lightNode, initialLightQueueCapacity)}
+}}
 
 // push appends a node to the tail, growing storage if full.
 func (q *lightQueue) push(n lightNode) {
@@ -43,17 +47,17 @@ func (q *lightQueue) push(n lightNode) {
 		q.grow()
 	}
 	q.nodes[q.tail] = n
-	q.tail = (q.tail + 1) % len(q.nodes)
+	q.tail = (q.tail + 1) & (len(q.nodes) - 1)
 	q.size++
 }
 
 // pop removes and returns the oldest queued node.
 func (q *lightQueue) pop() (lightNode, bool) {
 	if q.size == 0 {
-		return lightNode{}, false
+		return 0, false
 	}
 	n := q.nodes[q.head]
-	q.head = (q.head + 1) % len(q.nodes)
+	q.head = (q.head + 1) & (len(q.nodes) - 1)
 	q.size--
 	return n, true
 }
@@ -78,11 +82,16 @@ func (q *lightQueue) grow() {
 }
 
 // LightArea creates a lightArea with the lower corner of the lightArea at baseX and baseZ. The length of the Chunk
-// slice must be a square of a number, so 1, 4, 9 etc.
+// slice must be a square of a number, so 1, 4, 9 etc. LightArea panics if positions in the area do not fit in a
+// lightNode. With the height of the Overworld, an area of up to 32*32 chunks fits.
 func LightArea(c []*Chunk, baseX, baseZ int) *lightArea {
 	w := int(math.Sqrt(float64(len(c))))
 	if len(c) != w*w {
 		panic("area must have a square chunk area")
+	}
+	r, shift := c[0].r, uint(bits.Len(uint(w<<4-1)))
+	if bits.Len(uint(r.Height()|0xf))+int(2*shift) > lightNodePosBits {
+		panic("area is too large for light calculation")
 	}
 	return &lightArea{
 		br:    c[0].br,
@@ -90,7 +99,8 @@ func LightArea(c []*Chunk, baseX, baseZ int) *lightArea {
 		w:     w,
 		baseX: baseX << 4,
 		baseZ: baseZ << 4,
-		r:     c[0].r,
+		r:     r,
+		shift: shift,
 	}
 }
 
@@ -98,25 +108,31 @@ func LightArea(c []*Chunk, baseX, baseZ int) *lightArea {
 // individual chunks within the lightArea itself, without light crossing chunk borders.
 func (a *lightArea) Fill() {
 	a.initialiseLightSlices()
-	queue := newLightQueue(initialLightQueueCapacity)
+	queue := lightQueuePool.Get().(*lightQueue)
 	a.insertBlockLightNodes(queue)
 	a.insertSkyLightNodes(queue)
 
-	for !queue.empty() {
-		a.propagate(queue)
-	}
+	a.propagateAll(queue)
 }
 
 // Spread executes the light 'spreading' stage, where the lightArea has light spread from every Chunk into the
 // neighbouring chunks. The neighbouring chunks must have passed the light 'filling' stage before this
 // function is called for an lightArea that includes them.
 func (a *lightArea) Spread() {
-	queue := newLightQueue(initialLightQueueCapacity)
+	queue := lightQueuePool.Get().(*lightQueue)
 	a.insertLightSpreadingNodes(queue, BlockLight)
 	a.insertLightSpreadingNodes(queue, SkyLight)
 
+	a.propagateAll(queue)
+}
+
+// propagateAll propagates light nodes until the queue is empty and returns the queue to the pool.
+func (a *lightArea) propagateAll(queue *lightQueue) {
 	for !queue.empty() {
 		a.propagate(queue)
+	}
+	if len(queue.nodes) <= maxPooledLightQueueCapacity {
+		lightQueuePool.Put(queue)
 	}
 }
 
@@ -151,48 +167,64 @@ func (a *lightArea) iterSubChunks(filter func(sub *SubChunk) bool, f func(pos cu
 }
 
 // iterEdges iterates over all chunk edges within the lightArea and calls the function f with the cube.Pos at either
-// side of the edge.
-func (a *lightArea) iterEdges(filter func(a, b *SubChunk) bool, f func(a, b cube.Pos)) {
+// side of the edge, for every position where the levels of the light type passed differ by more than one.
+func (a *lightArea) iterEdges(lt light, f func(a, b cube.Pos)) {
 	minY, maxY := a.r[0]>>4, a.r[1]>>4
-	// First iterate over chunk X, Y and Z, so we can filter out a complete 16x16 sheet of blocks if the
-	// filter function returns false.
 	for cu := 1; cu < a.w; cu++ {
 		u := cu << 4
 		for cv := 0; cv < a.w; cv++ {
 			v := cv << 4
 			for cy := minY; cy < maxY; cy++ {
 				baseY := cy << 4
-
 				xa, za := cube.Pos{a.baseX + u, baseY, a.baseZ + v}, cube.Pos{a.baseX + v, baseY, a.baseZ + u}
-				xb, zb := xa.Side(cube.FaceWest), za.Side(cube.FaceNorth)
-
-				addX, addZ := filter(a.sub(xa), a.sub(xb)), filter(a.sub(za), a.sub(zb))
-				if !addX && !addZ {
-					continue
-				}
-				// The order of these loops allows us to take care of block spreading over both the X and Z axis by
-				// just swapping around the axes.
-				for addV := 0; addV < 16; addV++ {
-					for y := 0; y < 16; y++ {
-						// Finally, iterate over the 16x16 sheet and actually do the per-block checks.
-						if addX {
-							f(xa.Add(cube.Pos{0, y, addV}), xb.Add(cube.Pos{0, y, addV}))
-						}
-						if addZ {
-							f(za.Add(cube.Pos{addV, y}), zb.Add(cube.Pos{addV, y}))
-						}
-					}
-				}
+				a.iterEdge(lt, xa, xa.Side(cube.FaceWest), cube.Pos{0, 0, 1}, f)
+				a.iterEdge(lt, za, za.Side(cube.FaceNorth), cube.Pos{1}, f)
 			}
 		}
 	}
 }
 
+// iterEdge does the same as iterEdges for a single pair of SubChunks. pa and pb are the lowest positions at either side
+// of the edge, which runs in the direction passed.
+func (a *lightArea) iterEdge(lt light, pa, pb, direction cube.Pos, f func(a, b cube.Pos)) {
+	la, lb := lt.levels(a.sub(pa)), lt.levels(a.sub(pb))
+	if &la[0] == &lb[0] {
+		// Both sub chunks are either fully lit or have no light at all.
+		return
+	}
+	for range 16 {
+		for diff := unsettled(lightColumn(la, pa), lightColumn(lb, pb)); diff != 0; diff &= diff - 1 {
+			up := cube.Pos{0, bits.TrailingZeros64(diff) >> 2}
+			f(pa.Add(up), pb.Add(up))
+		}
+		pa, pb = pa.Add(direction), pb.Add(direction)
+	}
+}
+
+// lightColumn returns the 16 light levels of a sub chunk at the X and Z of pos, with the lowest Y in the lowest nibble.
+func lightColumn(levels []uint8, pos cube.Pos) uint64 {
+	return binary.LittleEndian.Uint64(levels[(pos[0]&0xf)<<7|(pos[2]&0xf)<<3:])
+}
+
+// unsettled compares two columns of 16 light levels and returns a mask with a bit set in the nibble of every level that
+// differs by more than one. Light cannot spread between levels closer than that, as it is attenuated by at least one.
+func unsettled(a, b uint64) uint64 {
+	const (
+		nibbles = 0x0f0f0f0f0f0f0f0f
+		bias    = 0x7e7e7e7e7e7e7e7e
+		high    = 0x8080808080808080
+	)
+	// Give every nibble a byte of its own, so that x+0x7e-y has its high bit set only if x-y > 1 and never borrows.
+	evenA, evenB, oddA, oddB := a&nibbles, b&nibbles, a>>4&nibbles, b>>4&nibbles
+	even := (evenA + bias - evenB) | (evenB + bias - evenA)
+	odd := (oddA + bias - oddB) | (oddB + bias - oddA)
+	return (even&high)>>4 | odd&high
+}
+
 // iterHeightmap iterates over the height map of the lightArea and calls the function f with the height map value, the
 // height map value of the highest neighbour and the Y value of the highest non-empty SubChunk.
-func (a *lightArea) iterHeightmap(f func(x, z int, height, highestNeighbour, highestY, lowestY int)) {
+func (a *lightArea) iterHeightmap(f func(x, z int, height, highestNeighbour, highestY int)) {
 	m, highestY := a.c[0].HeightMap(), a.c[0].Range().Min()
-	lowestY := highestY
 	for index := range a.c[0].sub {
 		if a.c[0].sub[index].Empty() {
 			continue
@@ -201,7 +233,7 @@ func (a *lightArea) iterHeightmap(f func(x, z int, height, highestNeighbour, hig
 	}
 	for x := uint8(0); x < 16; x++ {
 		for z := uint8(0); z < 16; z++ {
-			f(int(x)+a.baseX, int(z)+a.baseZ, int(m.At(x, z)), int(m.HighestNeighbour(x, z)), highestY, lowestY)
+			f(int(x)+a.baseX, int(z)+a.baseZ, int(m.At(x, z)), int(m.HighestNeighbour(x, z)), highestY)
 		}
 	}
 }
