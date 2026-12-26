@@ -293,10 +293,7 @@ func (s *Session) Spawn(c Controllable, tx *world.Tx) {
 	pos := c.Position()
 	s.chunkLoader = world.NewLoader(int(s.chunkRadius), tx.World(), s)
 	s.chunkLoader.Move(tx, pos)
-	s.writePacket(&packet.NetworkChunkPublisherUpdate{
-		Position: protocol.BlockPos{int32(pos[0]), int32(pos[1]), int32(pos[2])},
-		Radius:   uint32(s.chunkRadius) << 4,
-	})
+	s.sendChunkPublisher(cube.PosFromVec3(pos))
 
 	s.sendAvailableEntities(tx.World())
 
@@ -518,13 +515,9 @@ func (s *Session) sendChunks(tx *world.Tx, c Controllable) {
 	}
 	pos := c.Position()
 	s.chunkLoader.Move(tx, pos)
-	chunkPos := world.ChunkPos{int32(pos[0]) << 4, int32(pos[2]) << 4}
-	if s.lastChunkPos != chunkPos || worldSwitched {
-		s.lastChunkPos = chunkPos
-		s.writePacket(&packet.NetworkChunkPublisherUpdate{
-			Position: protocol.BlockPos{int32(pos[0]), int32(pos[1]), int32(pos[2])},
-			Radius:   uint32(s.chunkRadius) << 4,
-		})
+	blockPos := cube.PosFromVec3(pos)
+	if s.lastChunkPos != chunkPosFromBlockPos(blockPos) || worldSwitched {
+		s.sendChunkPublisher(blockPos)
 	}
 
 	s.blobMu.Lock()
@@ -535,6 +528,20 @@ func (s *Session) sendChunks(tx *world.Tx, c Controllable) {
 		toLoad = 4
 	}
 	s.chunkLoader.Load(tx, toLoad)
+}
+
+// sendChunkPublisher moves the area in which the client keeps chunks to the chunk that pos is in.
+func (s *Session) sendChunkPublisher(pos cube.Pos) {
+	s.lastChunkPos = chunkPosFromBlockPos(pos)
+	s.writePacket(&packet.NetworkChunkPublisherUpdate{
+		Position: protocol.BlockPos{int32(pos[0]), int32(pos[1]), int32(pos[2])},
+		Radius:   uint32(s.chunkRadius) << 4,
+	})
+}
+
+// chunkPosFromBlockPos returns the world.ChunkPos of the chunk that a block at a cube.Pos is in.
+func chunkPosFromBlockPos(pos cube.Pos) world.ChunkPos {
+	return world.ChunkPos{int32(pos[0] >> 4), int32(pos[2] >> 4)}
 }
 
 // handleWorldSwitch handles the player of the Session switching worlds.
