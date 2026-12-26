@@ -15,6 +15,7 @@ import (
 	"github.com/df-mc/dragonfly/server/player/chat"
 	"github.com/df-mc/dragonfly/server/session"
 	"github.com/df-mc/dragonfly/server/world"
+	"github.com/df-mc/dragonfly/server/world/chunk"
 	"github.com/google/uuid"
 	"github.com/sandertv/gophertunnel/minecraft"
 	"github.com/sandertv/gophertunnel/minecraft/protocol/login"
@@ -228,34 +229,64 @@ func TestPlayerInClosedWorld(t *testing.T) {
 }
 
 // A session that ends while its World closes must leave closing the player to
-// the World, which still saves it. This runs in real time because synctest does
-// not support waiting for World.Close.
-func TestWorldClosingSavesPlayer(t *testing.T) {
+// the World, or to the one that the player is moved to, as those still save it.
+// This runs in real time: synctest does not support waiting for World.Close.
+func TestClosingWorldsSavePlayer(t *testing.T) {
+	const settle = time.Second / 10
+
 	srv, l, prov := newTestServer(t, Config{})
-	prov.w = world.Config{Entities: entity.DefaultRegistry}.New()
+	source := world.Config{Entities: entity.DefaultRegistry}.New()
+	gen := gatedGenerator{gate: make(chan struct{})}
+	destination := world.Config{Entities: entity.DefaultRegistry, Generator: gen}.New()
+	prov.w = source
+
 	conn := newTestConn(uuid.New())
 	l.conns <- conn
 	for srv.PlayerCount() == 0 {
 		time.Sleep(time.Millisecond)
 	}
 
-	release := make(chan struct{})
-	prov.w.Do(func(*world.Tx) { <-release })
-	// Overflow the queue: World.Close waits for these before it closes players.
-	for range 1024 {
-		prov.w.Do(func(*world.Tx) {})
-	}
-	go prov.w.Close()
-	for prov.w.Do(func(*world.Tx) {}).Err() == nil {
-		time.Sleep(time.Millisecond)
-	}
+	var finishDestination func()
+	source.Handle(closeHandler{f: func(tx *world.Tx) {
+		h, _ := srv.Player(conn.id)
+		e, _ := h.Entity(tx)
+		tx.RemoveEntity(e)
+		destination.Do(func(tx *world.Tx) { tx.AddEntity(h) })
+		finishDestination = startClosing(destination)
+	}})
+	finishSource := startClosing(source)
 	_ = conn.Close()
-	time.Sleep(time.Second / 4)
-	close(release)
+	time.Sleep(settle)
+
+	// The source finishes closing while the player is being added to the
+	// destination, which then has yet to close the player.
+	finishSource()
+	_ = source.Close()
+	time.Sleep(settle)
+	close(gen.gate)
+	time.Sleep(settle)
+	finishDestination()
+
 	_ = srv.Close()
-	if _, saved := prov.saved[conn.id]; !saved {
+	if !prov.hasSaved(conn.id) {
 		t.Fatal("player data was not saved")
 	}
+}
+
+// startClosing closes w, but keeps it from closing its players until the
+// function returned is called.
+func startClosing(w *world.World) (finish func()) {
+	release := make(chan struct{})
+	w.Do(func(*world.Tx) { <-release })
+	// World.Close first waits for tasks that did not fit in the queue.
+	for range 1024 {
+		w.Do(func(*world.Tx) {})
+	}
+	go w.Close()
+	for w.Do(func(*world.Tx) {}).Err() == nil {
+		time.Sleep(time.Millisecond)
+	}
+	return func() { close(release) }
 }
 
 // Connections may take seconds to close. Only Server.Close may wait for that.
@@ -497,6 +528,22 @@ func (h spawnHandler) HandleEntitySpawn(_ *world.Tx, e world.Entity) {
 		h.f(p)
 	}
 }
+
+// closeHandler calls f when a World closes, before it closes its players.
+type closeHandler struct {
+	world.NopHandler
+	f func(tx *world.Tx)
+}
+
+func (h closeHandler) HandleClose(tx *world.Tx) { h.f(tx) }
+
+// gatedGenerator generates empty chunks once gate is closed.
+type gatedGenerator struct {
+	world.NopGenerator
+	gate chan struct{}
+}
+
+func (g gatedGenerator) GenerateChunk(world.ChunkPos, *chunk.Chunk) { <-g.gate }
 
 // subscriber is a chat.Subscriber that calls f for every message.
 type subscriber struct{ f func() }

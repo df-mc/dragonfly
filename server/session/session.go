@@ -516,14 +516,21 @@ func (s *Session) handlePackets() {
 func (s *Session) stop() {
 	defer s.CloseConnection()
 
+	// A closing World still closes, and so saves, the Controllables in it unless
+	// it is read-only, or moves them to another World. Let it finish first.
+	var waited *world.World
 	err := s.closeControllable()
 	for errors.Is(err, world.ErrWorldClosed) {
-		// A closing World still closes, and so saves, the Controllables in it
-		// unless it is read-only. Let it finish before giving up on that.
-		closed := s.awaitWorldClose()
-		if err = s.closeControllable(); closed {
+		w := s.world.Load()
+		if w == nil || w == waited {
 			break
 		}
+		// w is open if the Controllable just moved to it: it must not be closed.
+		if errors.Is(w.Do(func(*world.Tx) {}).Err(), world.ErrWorldClosed) {
+			_ = w.Close()
+			waited = w
+		}
+		err = s.closeControllable()
 	}
 	if sessionOwnerStopped(err) {
 		s.Close(nil, s.c)
@@ -550,19 +557,6 @@ func (s *Session) closeControllable() error {
 		s.Close(tx, c)
 		return nil
 	})
-}
-
-// awaitWorldClose waits for the World of the Controllable to finish closing.
-// It returns false if that World is open, which is only possible while the
-// Controllable is being added to another World that is closing.
-func (s *Session) awaitWorldClose() bool {
-	w := s.world.Load()
-	if !errors.Is(w.Do(func(*world.Tx) {}).Err(), world.ErrWorldClosed) {
-		time.Sleep(time.Second / 20)
-		return false
-	}
-	_ = w.Close()
-	return true
 }
 
 // background performs background tasks of the Session. This includes chunk sending and automatic command updating.
