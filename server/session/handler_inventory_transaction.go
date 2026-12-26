@@ -133,7 +133,7 @@ func (h *InventoryTransactionHandler) handleNormalTransaction(pk *packet.Invento
 	if count > actual.Count() {
 		return fmt.Errorf("tried to throw %v items, but held only %v in slot", count, actual.Count())
 	}
-	if !expected.Equal(actual) {
+	if !s.equalsClientItem(expected, actual) {
 		return fmt.Errorf("different item thrown than held in slot: %#v was thrown but held %#v", expected, actual)
 	}
 
@@ -207,7 +207,12 @@ func (h *InventoryTransactionHandler) handleUseItemTransaction(data *protocol.Us
 	case protocol.UseItemActionBreakBlock:
 		c.BreakBlock(pos)
 	case protocol.UseItemActionClickBlock:
-		c.UseItemOnBlock(pos, cube.Face(data.BlockFace), vec32To64(data.ClickedPosition))
+		// The face is only meaningful, and thus only validated, when a block is clicked.
+		face, err := faceFromProtocol(data.BlockFace)
+		if err != nil {
+			return err
+		}
+		c.UseItemOnBlock(pos, face, vec32To64(data.ClickedPosition))
 	case protocol.UseItemActionClickAir:
 		c.UseItem()
 	default:

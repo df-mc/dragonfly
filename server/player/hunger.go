@@ -1,6 +1,7 @@
 package player
 
 import (
+	"math"
 	"sync"
 )
 
@@ -67,16 +68,20 @@ func (m *hungerManager) resetExhaustion() {
 }
 
 // exhaust exhausts the player by the amount of points passed. If the total exhaustion level exceeds 4, a
-// saturation point, or food point, if saturation is 0, will be subtracted.
+// saturation point, or food point, if saturation is 0, will be subtracted. Points that are not finite are ignored.
 func (m *hungerManager) exhaust(points float64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	m.exhaustionLevel += points
-	for m.exhaustionLevel >= 4 {
-		// Maximum exhaustion value is 4, so keep removing one saturation point until the exhaustion level
-		// is below 4.
-		m.exhaustionLevel -= 4
+	level := m.exhaustionLevel + points
+	if math.IsNaN(level) || math.IsInf(level, 0) {
+		return
+	}
+	level = max(level, 0)
+	// Every 4 points of exhaustion remove one saturation or food point, until there are none left to remove.
+	steps := min(level/4, math.Ceil(m.saturationLevel)+float64(m.foodLevel))
+	m.exhaustionLevel = math.Mod(level, 4)
+	for range int(steps) {
 		m.desaturate()
 	}
 }

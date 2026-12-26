@@ -38,7 +38,8 @@ func (w WrittenBook) DecodeNBT(data map[string]any) any {
 	if pages, ok := data["pages"].([]any); ok {
 		w.Pages = make([]string, len(pages))
 		for i, page := range pages {
-			w.Pages[i] = page.(map[string]any)["text"].(string)
+			pageData, _ := page.(map[string]any)
+			w.Pages[i] = nbtString(pageData, "text")
 		}
 	}
 	w.Title, _ = data["title"].(string)

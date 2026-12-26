@@ -102,10 +102,22 @@ type stateHash struct {
 	name, properties string
 }
 
-// hashProperties produces a hash for the block properties held by the BlockState.
-func hashProperties(properties map[string]any) string {
+// mustHashProperties produces a hash for the block properties of a registered block. It panics if a property has an
+// invalid type: If block encoding is broken, we want to find out as soon as possible. This saves a lot of time debugging
+// in-game.
+func mustHashProperties(properties map[string]any) string {
+	h, err := hashProperties(properties)
+	if err != nil {
+		panic(err)
+	}
+	return h
+}
+
+// hashProperties produces a hash for the block properties held by the BlockState. An error is returned if a property has
+// an invalid type, which may be the case for properties that originate from a client.
+func hashProperties(properties map[string]any) (string, error) {
 	if properties == nil {
-		return ""
+		return "", nil
 	}
 	keys := make([]string, 0, len(properties))
 	for k := range properties {
@@ -130,11 +142,9 @@ func hashProperties(properties map[string]any) string {
 		case string:
 			b.WriteString(v)
 		default:
-			// If block encoding is broken, we want to find out as soon as possible. This saves a lot of time
-			// debugging in-game.
-			panic(fmt.Sprintf("invalid block property type %T for property %v", v, k))
+			return "", fmt.Errorf("invalid block property type %T for property %v", v, k)
 		}
 	}
 
-	return b.String()
+	return b.String(), nil
 }

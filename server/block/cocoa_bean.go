@@ -51,7 +51,7 @@ func (c CocoaBean) NeighbourUpdateTick(pos, _ cube.Pos, tx *world.Tx) {
 
 // UseOnBlock ...
 func (c CocoaBean) UseOnBlock(pos cube.Pos, face cube.Face, _ mgl64.Vec3, tx *world.Tx, user item.User, ctx *item.UseContext) bool {
-	pos, _, used := firstReplaceable(tx, pos, face, c)
+	pos, face, used := firstReplaceable(tx, pos, face, c)
 	if !used {
 		return false
 	}

@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	runtimedebug "runtime/debug"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -155,6 +156,9 @@ const selfEntityRuntimeID = 1
 // errSelfRuntimeID is an error returned during packet handling for fields that refer to the player itself and
 // must therefore always be 1.
 var errSelfRuntimeID = errors.New("invalid entity runtime ID: runtime ID for self must always be 1")
+
+// errSessionPanicked is returned by Session.callControllable if the function passed panicked.
+var errSessionPanicked = errors.New("session panicked")
 
 type Config struct {
 	Log *slog.Logger
@@ -403,6 +407,20 @@ func (s *Session) withControllable(ctx context.Context, f func(tx *world.Tx, c C
 	return err
 }
 
+// callControllable is like withControllable, but logs a panic in f and returns it as an error, so that it only ends this
+// session instead of the entire process. The panic is recovered on the world owner to preserve its original stack.
+func (s *Session) callControllable(action string, f func(tx *world.Tx, c Controllable) error) error {
+	return s.withControllable(context.Background(), func(tx *world.Tx, c Controllable) (err error) {
+		defer func() {
+			if r := recover(); r != nil {
+				s.conf.Log.Error("session panicked", "action", action, "panic", r, "stack", string(runtimedebug.Stack()))
+				err = fmt.Errorf("%w: %v", errSessionPanicked, r)
+			}
+		}()
+		return f(tx, c)
+	})
+}
+
 // sessionOwnerStopped reports whether err means the session's player can no
 // longer run owner callbacks, so session goroutines should stop quietly.
 func sessionOwnerStopped(err error) bool {
@@ -421,15 +439,20 @@ func (s *Session) handlePackets() {
 		// First close the Controllable. This might lead to a world change
 		// (player might be dead while disconnecting, in which case it will
 		// respawn first).
-		if err := s.withControllable(context.Background(), func(_ *world.Tx, c Controllable) error {
+		err := s.callControllable("close controllable", func(_ *world.Tx, c Controllable) error {
 			_ = c.Close()
 			return nil
-		}); err != nil && !sessionOwnerStopped(err) {
+		})
+		if errors.Is(err, errSessionPanicked) {
+			// The Controllable did not get to closing the connection itself.
+			defer s.CloseConnection()
+		}
+		if err != nil && !sessionOwnerStopped(err) {
 			s.conf.Log.Debug("close controllable: " + err.Error())
 		}
 		// Because the player might no longer be in the same world after
 		// closing, we create a new transaction
-		if err := s.withControllable(context.Background(), func(tx *world.Tx, c Controllable) error {
+		if err := s.callControllable("close session", func(tx *world.Tx, c Controllable) error {
 			s.Close(tx, c)
 			return nil
 		}); err != nil && !sessionOwnerStopped(err) {
@@ -441,7 +464,7 @@ func (s *Session) handlePackets() {
 		if err != nil {
 			return
 		}
-		err = s.withControllable(context.Background(), func(tx *world.Tx, c Controllable) error {
+		err = s.callControllable(fmt.Sprintf("handle %T", pk), func(tx *world.Tx, c Controllable) error {
 			return s.handlePacket(pk, tx, c)
 		})
 		if err != nil {

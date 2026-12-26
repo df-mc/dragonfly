@@ -67,7 +67,8 @@ func (f Firework) DecodeNBT(data map[string]any) any {
 		if explosions, ok := fireworks["Explosions"].([]any); ok {
 			f.Explosions = make([]FireworkExplosion, len(explosions))
 			for i, explosion := range f.Explosions {
-				f.Explosions[i] = explosion.DecodeNBT(explosions[i].(map[string]any)).(FireworkExplosion)
+				explosionData, _ := explosions[i].(map[string]any)
+				f.Explosions[i] = explosion.DecodeNBT(explosionData).(FireworkExplosion)
 			}
 		}
 		if durationTicks, ok := fireworks["Flight"].(uint8); ok {

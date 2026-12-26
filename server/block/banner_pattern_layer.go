@@ -1,8 +1,6 @@
 package block
 
 import (
-	"fmt"
-
 	"github.com/df-mc/dragonfly/server/internal/nbtconv"
 	"github.com/df-mc/dragonfly/server/item"
 )
@@ -23,12 +21,12 @@ func (b BannerPatternLayer) EncodeNBT() map[string]any {
 	}
 }
 
-// DecodeNBT decodes the given NBT map into a BannerPatternLayer and returns it.
+// DecodeNBT decodes the given NBT map into a BannerPatternLayer and returns it. Nil is returned if the pattern in the
+// NBT map is not known.
 func (b BannerPatternLayer) DecodeNBT(data map[string]any) any {
-	id := nbtconv.String(data, "Pattern")
-	pattern, exists := BannerPatternByID(id)
+	pattern, exists := BannerPatternByID(nbtconv.String(data, "Pattern"))
 	if !exists {
-		panic(fmt.Errorf("unknown banner pattern id %q", id))
+		return nil
 	}
 	b.Type = pattern
 	b.Colour = invertColourID(int16(nbtconv.Int32(data, "Color")))

@@ -19,6 +19,7 @@ import (
 
 	"github.com/df-mc/dragonfly/server/internal/blockinternal"
 	"github.com/df-mc/dragonfly/server/internal/iteminternal"
+	"github.com/df-mc/dragonfly/server/internal/skinutil"
 	"github.com/df-mc/dragonfly/server/internal/sliceutil"
 	_ "github.com/df-mc/dragonfly/server/item" // Imported for maintaining correct initialisation order.
 	"github.com/df-mc/dragonfly/server/player"
@@ -471,6 +472,12 @@ func (srv *Server) wait() {
 // channel.
 func (srv *Server) finaliseConn(ctx context.Context, conn session.Conn, l Listener) {
 	id := uuid.MustParse(conn.IdentityData().Identity)
+	playerSkin, err := srv.parseSkin(conn.ClientData())
+	if err != nil {
+		_ = l.Disconnect(conn, "Invalid skin.")
+		srv.conf.Log.Debug("spawn failed: "+err.Error(), "raddr", conn.RemoteAddr())
+		return
+	}
 	data := srv.defaultGameData()
 
 	d, w, err := srv.conf.PlayerProvider.Load(id, srv.dimension)
@@ -479,6 +486,7 @@ func (srv *Server) finaliseConn(ctx context.Context, conn session.Conn, l Listen
 		d.Position = w.Spawn().Vec3Centre()
 		d.GameMode = w.DefaultGameMode()
 	}
+	d.Skin = playerSkin
 
 	data.PlayerPosition = vec64To32(d.Position).Add(mgl32.Vec3{0, 1.62})
 	dim, _ := world.DimensionID(w.Dimension())
@@ -598,7 +606,6 @@ func (srv *Server) createPlayer(id uuid.UUID, conn session.Conn, conf player.Con
 	conf.XUID = conn.IdentityData().XUID
 	conf.UUID = id
 	conf.Locale, _ = language.Parse(strings.Replace(conn.ClientData().LanguageCode, "_", "-", 1))
-	conf.Skin = srv.parseSkin(conn.ClientData())
 	conf.Session = s
 
 	handle := world.EntitySpawnOpts{Position: conf.Position, ID: id}.New(player.Type, conf)
@@ -641,21 +648,30 @@ func (srv *Server) createWorld(dim world.Dimension, nether, end **world.World) *
 	return w
 }
 
-// parseSkin parses a skin from the login.ClientData and returns it.
-func (srv *Server) parseSkin(data login.ClientData) skin.Skin {
-	// Gophertunnel guarantees the following values are valid data and are of
-	// the correct size.
+// parseSkin parses a skin from the login.ClientData and returns it. An error is
+// returned if the dimensions of the skin, its cape or an animation are invalid.
+func (srv *Server) parseSkin(data login.ClientData) (skin.Skin, error) {
+	// Gophertunnel guarantees the following values are valid data, but its size
+	// checks can overflow, so dimensions must still be validated here.
 	skinResourcePatch, _ := base64.StdEncoding.DecodeString(data.SkinResourcePatch)
+	skinData, _ := base64.StdEncoding.DecodeString(data.SkinData)
+	capeData, _ := base64.StdEncoding.DecodeString(data.CapeData)
+	if err := skinutil.ValidateImage(data.SkinImageWidth, data.SkinImageHeight, len(skinData)); err != nil {
+		return skin.Skin{}, fmt.Errorf("invalid skin: %w", err)
+	}
+	if err := skinutil.ValidateImage(data.CapeImageWidth, data.CapeImageHeight, len(capeData)); err != nil {
+		return skin.Skin{}, fmt.Errorf("invalid cape: %w", err)
+	}
 
 	playerSkin := skin.New(data.SkinImageWidth, data.SkinImageHeight)
 	playerSkin.Persona = data.PersonaSkin
-	playerSkin.Pix, _ = base64.StdEncoding.DecodeString(data.SkinData)
+	playerSkin.Pix = skinData
 	playerSkin.Model, _ = base64.StdEncoding.DecodeString(data.SkinGeometry)
 	playerSkin.ModelConfig, _ = skin.DecodeModelConfig(skinResourcePatch)
 	playerSkin.FullID = data.SkinID
 
 	playerSkin.Cape = skin.NewCape(data.CapeImageWidth, data.CapeImageHeight)
-	playerSkin.Cape.Pix, _ = base64.StdEncoding.DecodeString(data.CapeData)
+	playerSkin.Cape.Pix = capeData
 
 	for _, animation := range data.AnimatedImageData {
 		var t skin.AnimationType
@@ -668,14 +684,19 @@ func (srv *Server) parseSkin(data login.ClientData) skin.Skin {
 			t = skin.AnimationBody128x128
 		}
 
+		animationData, _ := base64.StdEncoding.DecodeString(animation.Image)
+		if err := skinutil.ValidateImage(animation.ImageWidth, animation.ImageHeight, len(animationData)); err != nil {
+			return skin.Skin{}, fmt.Errorf("invalid skin animation: %w", err)
+		}
+
 		anim := skin.NewAnimation(animation.ImageWidth, animation.ImageHeight, animation.AnimationExpression, t)
 		anim.FrameCount = int(animation.Frames)
-		anim.Pix, _ = base64.StdEncoding.DecodeString(animation.Image)
+		anim.Pix = animationData
 
 		playerSkin.Animations = append(playerSkin.Animations, anim)
 	}
 
-	return playerSkin
+	return playerSkin, nil
 }
 
 // vec64To32 converts a mgl64.Vec3 to a mgl32.Vec3.

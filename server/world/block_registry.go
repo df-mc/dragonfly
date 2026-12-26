@@ -287,7 +287,7 @@ func (br *BasicBlockRegistry) RegisterBlock(b Block) {
 	if _, ok := b.(CustomBlock); ok {
 		br.registerBlockStateLocked(BlockState{Name: name, Properties: properties})
 	}
-	rid, ok := br.stateRuntimeIDs[stateHash{name: name, properties: hashProperties(properties)}]
+	rid, ok := br.stateRuntimeIDs[stateHash{name: name, properties: mustHashProperties(properties)}]
 	if !ok {
 		// We assume all blocks must have all their states registered beforehand. Vanilla blocks will have
 		// this done through registering of all states present in the block_states.nbt file.
@@ -317,7 +317,7 @@ func (br *BasicBlockRegistry) registerBlockStateLocked(s BlockState) {
 	if br.finalized {
 		panic("BlockRegistry.RegisterBlockState called on finalized BlockRegistry")
 	}
-	h := stateHash{name: s.Name, properties: hashProperties(s.Properties)}
+	h := stateHash{name: s.Name, properties: mustHashProperties(s.Properties)}
 	if _, ok := br.stateRuntimeIDs[h]; ok {
 		panic(fmt.Sprintf("cannot register the same state twice (%+v)", s))
 	}
@@ -367,7 +367,7 @@ func (br *BasicBlockRegistry) Finalize() {
 	for idx, b := range br.blocks {
 		rid := uint32(idx)
 		name, properties := b.EncodeBlock()
-		h := stateHash{name: name, properties: hashProperties(properties)}
+		h := stateHash{name: name, properties: mustHashProperties(properties)}
 		if name == "minecraft:air" {
 			br.airRID = rid
 			foundAir = true
@@ -447,10 +447,12 @@ func (br *BasicBlockRegistry) StateToRuntimeID(name string, properties map[strin
 	if !br.finalized {
 		panic("BlockRegistry.StateToRuntimeID called on non finalized BlockRegistry")
 	}
-	if rid, ok := br.stateRuntimeIDs[stateHash{name: name, properties: hashProperties(properties)}]; ok {
-		return rid, true
+	if h, err := hashProperties(properties); err == nil {
+		if rid, ok := br.stateRuntimeIDs[stateHash{name: name, properties: h}]; ok {
+			return rid, true
+		}
 	}
-	rid, ok := br.stateRuntimeIDs[stateHash{name: name, properties: hashProperties(br.blockProperties[name])}]
+	rid, ok := br.stateRuntimeIDs[stateHash{name: name, properties: mustHashProperties(br.blockProperties[name])}]
 	return rid, ok
 }
 
@@ -504,7 +506,7 @@ func (br *BasicBlockRegistry) BlockByRuntimeIDOrAir(rid uint32) Block {
 // Block.EncodeBlock method and looking it up in the stateRuntimeIDs map.
 func (br *BasicBlockRegistry) slowBlockRuntimeID(b Block) uint32 {
 	name, properties := b.EncodeBlock()
-	rid, ok := br.stateRuntimeIDs[stateHash{name: name, properties: hashProperties(properties)}]
+	rid, ok := br.stateRuntimeIDs[stateHash{name: name, properties: mustHashProperties(properties)}]
 	if !ok {
 		panic(fmt.Sprintf("cannot find block by (name + properties): %#v", b))
 	}
@@ -529,7 +531,11 @@ func (br *BasicBlockRegistry) BlockByName(name string, properties map[string]any
 	if !br.finalized {
 		panic("BlockRegistry.BlockByName called on non finalized BlockRegistry")
 	}
-	rid, ok := br.stateRuntimeIDs[stateHash{name: name, properties: hashProperties(properties)}]
+	h, err := hashProperties(properties)
+	if err != nil {
+		return nil, false
+	}
+	rid, ok := br.stateRuntimeIDs[stateHash{name: name, properties: h}]
 	if !ok {
 		return nil, false
 	}

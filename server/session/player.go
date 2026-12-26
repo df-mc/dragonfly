@@ -14,6 +14,7 @@ import (
 	"github.com/df-mc/dragonfly/server/block"
 	"github.com/df-mc/dragonfly/server/entity"
 	"github.com/df-mc/dragonfly/server/entity/effect"
+	"github.com/df-mc/dragonfly/server/internal/skinutil"
 	"github.com/df-mc/dragonfly/server/item"
 	"github.com/df-mc/dragonfly/server/item/creative"
 	"github.com/df-mc/dragonfly/server/item/inventory"
@@ -780,7 +781,7 @@ func (s *Session) VerifySlot(slot int, expected item.Stack) error {
 
 	// The item the client claims to have must be identical to the one we have
 	// registered server-side.
-	if !clientSideItem.Equal(actual) {
+	if !s.equalsClientItem(clientSideItem, actual) {
 		s.sendItem(actual, slot, protocol.WindowIDInventory)
 		// Only ever debug these as they are frequent and expected to happen
 		// whenever client and server get out of sync.
@@ -1039,8 +1040,11 @@ func stackFromItem(br world.BlockRegistry, it item.Stack) protocol.ItemStack {
 	}
 }
 
-// stackToItem converts a network ItemStack representation back to an item.Stack.
+// stackToItem converts a network ItemStack representation back to an item.Stack. Values set using item.Stack.WithValue
+// are left out: They are gob encoded, which must never be decoded from untrusted client data.
 func stackToItem(br world.BlockRegistry, it protocol.ItemStack) item.Stack {
+	it.NBTData, _ = stripItemValues(it.NBTData).(map[string]any)
+
 	t, ok := world.ItemByRuntimeID(it.NetworkID, int16(it.MetadataValue))
 	if !ok {
 		t = block.Air{}
@@ -1060,6 +1064,34 @@ func stackToItem(br world.BlockRegistry, it protocol.ItemStack) item.Stack {
 	}
 	s := item.NewStack(t, int(it.Count))
 	return item.ReadNBT(it.NBTData, &s)
+}
+
+// stripItemValues returns a copy of the NBT passed without the item values of any item in it, including those of items
+// nested in, for example, a shulker box.
+func stripItemValues(v any) any {
+	switch v := v.(type) {
+	case map[string]any:
+		m := make(map[string]any, len(v))
+		for k, val := range v {
+			if k != "dragonflyData" {
+				m[k] = stripItemValues(val)
+			}
+		}
+		return m
+	case []any:
+		s := make([]any, len(v))
+		for i, val := range v {
+			s[i] = stripItemValues(val)
+		}
+		return s
+	}
+	return v
+}
+
+// equalsClientItem checks if an item.Stack obtained using stackToItem matches the actual server-side item.Stack. Item
+// values, which stackToItem leaves out, are not compared.
+func (s *Session) equalsClientItem(client, actual item.Stack) bool {
+	return client.Equal(actual) || client.Equal(stackToItem(s.br, stackFromItem(s.br, actual)))
 }
 
 // instanceFromItem converts an item.Stack to its network ItemInstance representation.
@@ -1148,6 +1180,12 @@ func protocolToSkin(sk protocol.Skin) (s skin.Skin, err error) {
 	if sk.SkinID == "" {
 		return skin.Skin{}, fmt.Errorf("SkinID must not be an empty string")
 	}
+	if err := skinutil.ValidateImage(int(sk.SkinImageWidth), int(sk.SkinImageHeight), len(sk.SkinData)); err != nil {
+		return skin.Skin{}, fmt.Errorf("invalid skin: %w", err)
+	}
+	if err := skinutil.ValidateImage(int(sk.CapeImageWidth), int(sk.CapeImageHeight), len(sk.CapeData)); err != nil {
+		return skin.Skin{}, fmt.Errorf("invalid cape: %w", err)
+	}
 
 	s = skin.New(int(sk.SkinImageWidth), int(sk.SkinImageHeight))
 	s.Persona = sk.PersonaSkin
@@ -1178,6 +1216,9 @@ func protocolToSkin(sk protocol.Skin) (s skin.Skin, err error) {
 			t = skin.AnimationBody128x128
 		default:
 			return skin.Skin{}, fmt.Errorf("invalid animation type: %v", anim.AnimationType)
+		}
+		if err := skinutil.ValidateImage(int(anim.ImageWidth), int(anim.ImageHeight), len(anim.ImageData)); err != nil {
+			return skin.Skin{}, fmt.Errorf("invalid skin animation: %w", err)
 		}
 
 		animation := skin.NewAnimation(int(anim.ImageWidth), int(anim.ImageHeight), int(anim.ExpressionType), t)
