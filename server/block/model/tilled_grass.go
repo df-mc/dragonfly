@@ -8,9 +8,12 @@ import (
 // TilledGrass is a model used for grass that has been tilled in some way, such as dirt paths and farmland.
 type TilledGrass struct{}
 
+// tilledGrassBBoxes is the slice shared by all tilled grass.
+var tilledGrassBBoxes = []cube.BBox{full.ExtendTowards(cube.FaceUp, -0.0625)}
+
 // BBox returns a physics.BBox that spans an entire block.
 func (TilledGrass) BBox(cube.Pos, world.BlockSource) []cube.BBox {
-	return []cube.BBox{full.ExtendTowards(cube.FaceUp, -0.0625)}
+	return tilledGrassBBoxes
 }
 
 // FaceSolid always returns true.

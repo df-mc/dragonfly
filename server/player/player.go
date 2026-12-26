@@ -2141,10 +2141,6 @@ func (p *Player) placeBlock(pos cube.Pos, b world.Block, ignoreBBox bool) bool {
 // itself, the second bool returned is true too.
 func (p *Player) obstructedPos(pos cube.Pos, b world.Block) (obstructed, selfOnly bool) {
 	blockBoxes := b.Model().BBox(pos, p.tx)
-	for i, box := range blockBoxes {
-		blockBoxes[i] = box.Translate(pos.Vec3())
-	}
-
 	for e := range p.tx.EntitiesWithin(cube.Box(-3, -3, -3, 3, 3, 3).Translate(pos.Vec3())) {
 		t := e.H().Type()
 		switch t {
@@ -2154,7 +2150,8 @@ func (p *Player) obstructedPos(pos cube.Pos, b world.Block) (obstructed, selfOnl
 			if g, ok := e.(interface{ GameMode() world.GameMode }); ok && g.GameMode() == world.GameModeSpectator {
 				continue
 			}
-			if cube.AnyIntersections(blockBoxes, t.BBox(e).Translate(e.Position()).Grow(-1e-4)) {
+			// The bounding boxes of the block are relative to its position, so the entity's must be too.
+			if cube.AnyIntersections(blockBoxes, t.BBox(e).Translate(e.Position().Sub(pos.Vec3())).Grow(-1e-4)) {
 				obstructed = true
 				if e.H() == p.handle {
 					continue
@@ -2954,31 +2951,32 @@ func (p *Player) insideOfSolid() bool {
 // checkCollisions checks the player's block collisions.
 func (p *Player) checkBlockCollisions(vel mgl64.Vec3) {
 	entityBBox := Type.BBox(p).Translate(p.Position())
-	deltaX, deltaY, deltaZ := vel[0], vel[1], vel[2]
-
 	p.checkEntityInsiders(entityBBox)
 
-	grown := entityBBox.Extend(vel).Grow(0.25)
-	low, high := grown.Min(), grown.Max()
-	minX, minY, minZ := int(math.Floor(low[0])), int(math.Floor(low[1])), int(math.Floor(low[2]))
-	maxX, maxY, maxZ := int(math.Ceil(high[0])), int(math.Ceil(high[1])), int(math.Ceil(high[2]))
+	// epsilon is the epsilon used for thresholds for change used for change in position and velocity.
+	const epsilon = 0.001
 
-	// A prediction of one BBox per block, plus an additional 2, in case
-	blocks := make([]cube.BBox, 0, (maxX-minX)*(maxY-minY)*(maxZ-minZ)+2)
-	for y := minY; y <= maxY; y++ {
-		for x := minX; x <= maxX; x++ {
-			for z := minZ; z <= maxZ; z++ {
+	if vel.ApproxEqualThreshold(mgl64.Vec3{}, epsilon) {
+		// The player does not move on any axis, so it cannot collide with anything.
+		p.collidedHorizontally, p.collidedVertically = false, false
+		return
+	}
+	deltaX, deltaY, deltaZ := vel[0], vel[1], vel[2]
+
+	// Players rarely have more blocks around them than fit in buf, which keeps the bounding boxes off the heap.
+	var buf [32]cube.BBox
+	blocks := buf[:0]
+	low, high := collisionRange(entityBBox.Extend(vel))
+	for y := low[1]; y <= high[1]; y++ {
+		for x := low[0]; x <= high[0]; x++ {
+			for z := low[2]; z <= high[2]; z++ {
 				pos := cube.Pos{x, y, z}
-				boxes := p.tx.Block(pos).Model().BBox(pos, p.tx)
-				for _, box := range boxes {
+				for _, box := range p.tx.Block(pos).Model().BBox(pos, p.tx) {
 					blocks = append(blocks, box.Translate(pos.Vec3()))
 				}
 			}
 		}
 	}
-
-	// epsilon is the epsilon used for thresholds for change used for change in position and velocity.
-	const epsilon = 0.001
 
 	if !mgl64.FloatEqualThreshold(deltaY, 0, epsilon) {
 		// First we move the entity BBox on the Y axis.
@@ -3003,6 +3001,13 @@ func (p *Player) checkBlockCollisions(vel mgl64.Vec3) {
 
 	p.collidedHorizontally = !mgl64.FloatEqual(deltaX, vel[0]) || !mgl64.FloatEqual(deltaZ, vel[2])
 	p.collidedVertically = !mgl64.FloatEqual(deltaY, vel[1])
+}
+
+// collisionRange returns the range of blocks that may have a BBox intersecting with the box passed. This includes blocks
+// up to half a block away, because fences and opened shulker boxes extend that far out of their own block.
+func collisionRange(box cube.BBox) (low, high cube.Pos) {
+	grown := box.Grow(0.5)
+	return cube.PosFromVec3(grown.Min()), cube.PosFromVec3(grown.Max())
 }
 
 // checkEntityInsiders checks if the player is colliding with any EntityInsider blocks.
@@ -3055,13 +3060,14 @@ func (p *Player) checkEntitySteppers() {
 // checkOnGround checks if the player is currently considered to be on the ground.
 func (p *Player) checkOnGround(deltaPos mgl64.Vec3) bool {
 	box := Type.BBox(p).Translate(p.Position()).Extend(mgl64.Vec3{0, -0.05}).Extend(deltaPos.Mul(-1.0))
-	b := box.Grow(1)
+	low, high := collisionRange(box)
+	// Blocks above the player do not support it, even if they extend down into it.
+	high[1] = int(math.Ceil(box.Max()[1])) - 1
 
-	epsilon := mgl64.Vec3{mgl64.Epsilon, mgl64.Epsilon, mgl64.Epsilon}
-	low, high := cube.PosFromVec3(b.Min().Add(epsilon)), cube.PosFromVec3(b.Max().Sub(epsilon))
-	for x := low[0]; x <= high[0]; x++ {
-		for z := low[2]; z <= high[2]; z++ {
-			for y := low[1]; y < high[1]; y++ {
+	// Start at the player's feet, as that is where the ground is most likely found.
+	for y := low[1]; y <= high[1]; y++ {
+		for x := low[0]; x <= high[0]; x++ {
+			for z := low[2]; z <= high[2]; z++ {
 				pos := cube.Pos{x, y, z}
 				for _, bb := range p.tx.Block(pos).Model().BBox(pos, p.tx) {
 					if bb.Translate(pos.Vec3()).IntersectsWith(box) {

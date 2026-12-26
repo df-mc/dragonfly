@@ -7,7 +7,8 @@ import (
 // BlockModel represents the model of a block. These models specify the ways a block can be collided with and
 // whether specific faces are solid wrt. being able to, for example, place torches onto those sides.
 type BlockModel interface {
-	// BBox returns the bounding boxes that a block with this model can be collided with.
+	// BBox returns the bounding boxes that a block with this model can be collided with. The slice returned may be
+	// shared between calls and must not be modified.
 	BBox(pos cube.Pos, s BlockSource) []cube.BBox
 	// FaceSolid checks if a specific face of a block at the position in a world passed is solid. Blocks may
 	// be attached to these faces.
