@@ -1,7 +1,9 @@
 package world
 
 import (
+	"cmp"
 	"math"
+	"slices"
 	"sync"
 
 	"github.com/go-gl/mathgl/mgl64"
@@ -114,8 +116,8 @@ func (l *Loader) Load(tx *Tx, n int) {
 		l.pending[pos] = struct{}{}
 
 		// Shift the first element from the load queue off so that we can take a new one during the next
-		// iteration.
-		l.loadQueue = l.loadQueue[1:]
+		// iteration. Deleting it instead of reslicing keeps the capacity of the queue.
+		l.loadQueue = slices.Delete(l.loadQueue, 0, 1)
 		l.mu.Unlock()
 
 		if !w.loadChunkAsync(tx, pos, func(tx2 *Tx, col *Column) {
@@ -238,33 +240,53 @@ func (l *Loader) queueLoad(pos ChunkPos) {
 // which chunks around the position the loader is now in should be loaded. Chunks are ordered to be loaded
 // from the middle outwards.
 func (l *Loader) populateLoadQueue() {
-	// We'll first load the chunk positions to load in a map indexed by the distance to the centre (basically,
-	// what precedence it should have), and put them in the loadQueue in that order.
-	queue := map[int32][]ChunkPos{}
+	l.loadQueue = l.loadQueue[:0]
+	for _, offset := range loadOrder(l.r) {
+		pos := ChunkPos{l.pos[0] + offset[0], l.pos[1] + offset[1]}
+		if _, ok := l.loaded[pos]; ok {
+			// The chunk was already loaded, so we don't need to do anything.
+			continue
+		}
+		if _, ok := l.pending[pos]; ok {
+			// The chunk is already queued to be loaded.
+			continue
+		}
+		l.loadQueue = append(l.loadQueue, pos)
+	}
+}
 
-	r := int32(l.r)
+// maxCachedRadius is the highest chunk radius that the load order is cached for.
+const maxCachedRadius = 32
+
+// cachedLoadOrder returns the load order for maxCachedRadius, which must not be modified.
+var cachedLoadOrder = sync.OnceValue(func() []ChunkPos {
+	return newLoadOrder(maxCachedRadius)
+})
+
+// loadOrder returns the offsets of all chunks within radius r of a centre chunk, ordered from the middle
+// outwards. The slice returned may be shared and must not be modified.
+func loadOrder(r int) []ChunkPos {
+	if r > maxCachedRadius {
+		return newLoadOrder(r)
+	}
+	// Offsets are ordered by distance first, so the order for a smaller radius is a prefix of the cached one.
+	offsets := cachedLoadOrder()
+	n, _ := slices.BinarySearchFunc(offsets, int32(r)+1, func(offset ChunkPos, dist int32) int {
+		return cmp.Compare(chunkDistance(offset, ChunkPos{}), dist)
+	})
+	return offsets[:n]
+}
+
+// newLoadOrder creates the load order for radius r. Offsets at an equal distance are ordered by x, then z.
+func newLoadOrder(r int) []ChunkPos {
+	byDistance := make([][]ChunkPos, r+1)
 	for x := -r; x <= r; x++ {
 		for z := -r; z <= r; z++ {
-			pos := ChunkPos{x + l.pos[0], z + l.pos[1]}
-			dist := chunkDistance(pos, l.pos)
-			if dist > r {
-				// The chunk was outside the chunk radius.
-				continue
+			offset := ChunkPos{int32(x), int32(z)}
+			if dist := int(chunkDistance(offset, ChunkPos{})); dist <= r {
+				byDistance[dist] = append(byDistance[dist], offset)
 			}
-			if _, ok := l.loaded[pos]; ok {
-				// The chunk was already loaded, so we don't need to do anything.
-				continue
-			}
-			if _, ok := l.pending[pos]; ok {
-				// The chunk is already queued to be loaded.
-				continue
-			}
-			queue[dist] = append(queue[dist], pos)
 		}
 	}
-
-	l.loadQueue = l.loadQueue[:0]
-	for i := int32(0); i <= r; i++ {
-		l.loadQueue = append(l.loadQueue, queue[i]...)
-	}
+	return slices.Concat(byDistance...)
 }

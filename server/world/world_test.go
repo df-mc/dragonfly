@@ -2,6 +2,7 @@ package world
 
 import (
 	"context"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -143,6 +144,30 @@ func TestSynchronousAdvanceTickTicksViewerlessBlockEntities(t *testing.T) {
 	w.AdvanceTick()
 	if tb.ticks == 0 {
 		t.Fatal("expected block entity to tick")
+	}
+}
+
+// TestLoaderLoadOrder verifies that chunks are queued by rounded distance, then x,
+// then z, for radii within and beyond the cached load order.
+func TestLoaderLoadOrder(t *testing.T) {
+	centre, pending := ChunkPos{-3, 5}, ChunkPos{-2, 5}
+	for _, r := range []int{-1, 0, 1, 16, maxCachedRadius, maxCachedRadius + 1} {
+		l := &Loader{r: r, pos: centre, loaded: map[ChunkPos]*Column{centre: nil}, pending: map[ChunkPos]struct{}{pending: {}}}
+		l.populateLoadQueue()
+
+		var want []ChunkPos
+		for dist := range int32(r + 1) {
+			for x := centre[0] - dist; x <= centre[0]+dist; x++ {
+				for z := centre[1] - dist; z <= centre[1]+dist; z++ {
+					if pos := (ChunkPos{x, z}); chunkDistance(pos, centre) == dist && pos != centre && pos != pending {
+						want = append(want, pos)
+					}
+				}
+			}
+		}
+		if !slices.Equal(l.loadQueue, want) {
+			t.Fatalf("radius %v: load queue does not match expected order", r)
+		}
 	}
 }
 
