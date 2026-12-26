@@ -106,7 +106,11 @@ func (e *EntityHandle) trackCloseSchedule(task *Task) *World {
 	w.scheduleMu.Lock()
 	defer w.scheduleMu.Unlock()
 	if !w.closeAcceptingEntityTasks.Load() {
-		task.failIfPending(ErrWorldClosed)
+		// While the entity is still being added to w, the task must wait for that
+		// to finish. runScheduled fails it afterwards.
+		if e.worldReady {
+			task.failIfPending(ErrWorldClosed)
+		}
 		return nil
 	}
 	select {

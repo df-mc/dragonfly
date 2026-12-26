@@ -1010,7 +1010,6 @@ func (p *Player) respawn(f func(p *Player)) {
 
 	p.Handler().HandleRespawn(p, &pos, &w)
 
-	sess := p.session()
 	src := p.tx.World()
 	handle := p.tx.RemoveEntity(p)
 	// restore re-adds the player through tx and finishes with f or the normal
@@ -1049,15 +1048,23 @@ func (p *Player) respawn(f func(p *Player)) {
 			if err == nil || errors.Is(err, world.ErrTaskPanicked) {
 				return
 			}
-			// The source world is gone too; the handle is orphaned. Close the
-			// session without a world so the stop handler still runs, then
-			// free the connection.
-			_ = handle.Close()
-			sess.Disconnect("respawn failed")
-			sess.Close(nil, p)
-			sess.CloseConnection()
+			// The source world is gone too; the handle is orphaned.
+			p.closeOrphaned("respawn failed")
 		})
 	})
+}
+
+// closeOrphaned closes a player that was removed from its world and cannot be
+// added to one any more. Its session is closed without a world, so that the
+// stop handler still runs.
+func (p *Player) closeOrphaned(msg string) {
+	if s := p.s; s != nil {
+		s.Disconnect(msg)
+		_ = p.handle.Close()
+		s.Close(nil, p)
+		return
+	}
+	_ = p.handle.Close()
 }
 
 // spawnLocation designates a players safe spawn location.
@@ -3397,7 +3404,6 @@ func (p *Player) quit(msg string) {
 		// on the session goroutine, which cannot schedule work anymore once
 		// the world starts closing.
 		s.Close(p.tx, p)
-		s.CloseConnection()
 		return
 	}
 	// Only remove the player from the world if it's not attached to a session. If it is attached to a session, the
