@@ -51,7 +51,8 @@ type EntityHandle struct {
 	cond         *sync.Cond
 	worldless    *atomic.Bool
 	weakTxActive bool
-	w            *World
+	w            *World                // Guarded by cond.L, set using setWorldLocked.
+	atomicW      atomic.Pointer[World] // Mirrors w for reads without cond.L held.
 	// worldReady becomes true only after AddEntity finishes registering and
 	// opening the entity in w. Scheduled callbacks wait for this handoff.
 	worldReady bool
@@ -143,7 +144,7 @@ func (e *EntityHandle) Type() EntityType {
 // A non-nil Entity is returned only if the entity's world matches the world of
 // the Tx. If they do not match, false is returned.
 func (e *EntityHandle) Entity(tx *Tx) (Entity, bool) {
-	if e == nil || e.w != tx.World() {
+	if e == nil || e.atomicW.Load() != tx.World() {
 		return nil, false
 	}
 	return e.t.Open(tx, e, &e.data), true
@@ -239,7 +240,7 @@ func (e *EntityHandle) execWorld(f func(tx *Tx, e Entity), weak bool, cancel <-c
 		e.cond.L.Unlock()
 		return false
 	}
-	if e.w.closed.Load() && !e.w.closeAcceptingEntityTasks.Load() && e.w != allowedCloseWorld {
+	if e.w.closed.Load() && e.w != allowedCloseWorld {
 		if weak {
 			e.clearWeakTxActiveLocked()
 		}
@@ -264,7 +265,7 @@ func (e *EntityHandle) execWorld(f func(tx *Tx, e Entity), weak bool, cancel <-c
 		ran.Store(true)
 		f(tx, ent)
 	}, allowedCloseWorld)
-	if !ret && e.w != nil && e.w != closeWorld && e.w.closed.Load() && !e.w.closeAcceptingEntityTasks.Load() && e.w != allowedCloseWorld {
+	if !ret && e.w != nil && e.w != closeWorld && e.w.closed.Load() && e.w != allowedCloseWorld {
 		e.clearWeakTxActiveLocked()
 		e.cond.L.Unlock()
 		return false
@@ -336,10 +337,7 @@ func (e *EntityHandle) unsetAndLockWorld() {
 	defer e.cond.L.Unlock()
 
 	e.worldless.Store(true)
-	e.w = nil
-	e.worldReady = false
-	e.worldVersion.Add(1)
-	e.notifyWorldChangedLocked()
+	e.setWorldLocked(nil)
 }
 
 // setAndUnlockWorld starts binding e to w. Scheduled callbacks remain blocked
@@ -351,7 +349,14 @@ func (e *EntityHandle) setAndUnlockWorld(w *World) {
 	if e.w != nil {
 		panic("cannot add entity to new world before removing from old world")
 	}
+	e.setWorldLocked(w)
+}
+
+// setWorldLocked changes e.w and notifies everything that depends on it.
+// e.cond.L must be held.
+func (e *EntityHandle) setWorldLocked(w *World) {
 	e.w = w
+	e.atomicW.Store(w)
 	e.worldReady = false
 	e.worldVersion.Add(1)
 	e.notifyWorldChangedLocked()
@@ -376,8 +381,8 @@ func (e *EntityHandle) notifyWorldChangedLocked() {
 	e.cond.Broadcast()
 }
 
-// setAndUnlockWorldAt sets e's position before publishing e to the World
-// passed, then broadcasts e.cond so waiters can open the entity.
+// setAndUnlockWorldAt is like setAndUnlockWorld, but sets e's position before
+// publishing e to the World passed.
 func (e *EntityHandle) setAndUnlockWorldAt(w *World, pos mgl64.Vec3) {
 	e.cond.L.Lock()
 	defer e.cond.L.Unlock()
@@ -386,8 +391,7 @@ func (e *EntityHandle) setAndUnlockWorldAt(w *World, pos mgl64.Vec3) {
 		panic("cannot add entity to new world before removing from old world")
 	}
 	e.data.Pos = pos
-	e.w = w
-	e.cond.Broadcast()
+	e.setWorldLocked(w)
 }
 
 // decodeNBT decodes the position, velocity, rotation, age, on-fire duration and

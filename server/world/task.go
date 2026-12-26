@@ -417,3 +417,8 @@ func (st scheduledTransaction) Run(w *World) {
 	tx.runDeferred()
 	st.task.finish(err)
 }
+
+// fail completes the task with ErrWorldClosed if it did not start yet.
+func (st scheduledTransaction) fail() {
+	st.task.failIfPending(ErrWorldClosed)
+}

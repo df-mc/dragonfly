@@ -12,7 +12,10 @@ import (
 // Settings to multiple worlds created using New, in which case the Settings are synchronised between the worlds.
 type Settings struct {
 	sync.Mutex
-	ref atomic.Int32
+	ref atomic.Int32 // Open Worlds using the Settings. The first one advances the time.
+
+	providerMu    sync.Mutex
+	providerUsers map[any]int
 
 	// Name is the display name of the World.
 	Name string

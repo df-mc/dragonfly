@@ -73,8 +73,8 @@ type Handler interface {
 	HandleRedstoneUpdate(ctx *Context, update RedstoneUpdate)
 	// HandleClose handles the World being closed. HandleClose may be used as a
 	// moment to finish code running on other goroutines that operates on the
-	// World specifically. HandleClose is called directly before the World stops
-	// ticking and before any chunks are saved to disk.
+	// World specifically. HandleClose is called after the World stops ticking,
+	// but before its chunks are saved to disk.
 	HandleClose(tx *Tx)
 }
 

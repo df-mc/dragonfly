@@ -5,8 +5,10 @@ import (
 	"github.com/df-mc/dragonfly/server/item"
 	"github.com/df-mc/dragonfly/server/item/inventory"
 	"github.com/df-mc/dragonfly/server/world"
+	"maps"
 	"math"
 	"math/rand/v2"
+	"slices"
 	"sync"
 	"time"
 )
@@ -176,7 +178,19 @@ func (s *smelter) setDurations(remaining, max, cook time.Duration) {
 // tickSmelting ticks the smelter, ensuring the necessary items exist in the furnace, and then processing all inputted
 // items for the necessary duration.
 func (s *smelter) tickSmelting(requirement, decrement time.Duration, lit bool, supported func(item.SmeltInfo) bool) bool {
+	lit, changes, updateViewers := s.advanceSmelting(requirement, decrement, lit, supported)
+	// Applied first, so that slots changed by viewers below are not overwritten.
+	applySlotChanges(s.inventory, changes)
+	updateViewers()
+	return lit
+}
+
+// advanceSmelting advances the durations of the smelter by a tick. It returns whether the smelter is lit, the
+// inventory changes to apply and a function that shows the new durations to viewers. Both must be handled without
+// holding s.mu: viewers may call methods on the smelter.
+func (s *smelter) advanceSmelting(requirement, decrement time.Duration, lit bool, supported func(item.SmeltInfo) bool) (_ bool, changes []slotChange, updateViewers func()) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 
 	// First keep track of our past durations, since if any of them change, we need to be able to tell they did and then
 	// update the viewers on the change.
@@ -212,7 +226,7 @@ func (s *smelter) tickSmelting(requirement, decrement time.Duration, lit bool, s
 	canSmelt := input.Count() > 0 && (inputInfo.Product.Comparable(product)) && !inputInfo.Product.Empty() && product.Count() < product.MaxCount()
 	if s.remainingDuration <= 0 && canSmelt && fuelInfo.Duration > 0 && fuel.Count() > 0 {
 		s.remainingDuration, s.maxDuration, lit = fuelInfo.Duration, fuelInfo.Duration, true
-		defer s.inventory.SetItem(1, fuelInfo.Residue)
+		changes = append(changes, slotChange{slot: 1, it: fuelInfo.Residue})
 	}
 
 	// Now we need to process a single stage of fuel loss. First, ensure that we have enough remaining duration.
@@ -229,8 +243,10 @@ func (s *smelter) tickSmelting(requirement, decrement time.Duration, lit bool, s
 			// Check if we've cooked enough to match the requirement.
 			if s.cookDuration >= requirement {
 				// We can now create the product and reduce the input by one.
-				defer s.inventory.SetItem(0, input.Grow(-1))
-				defer s.inventory.SetItem(2, item.NewStack(inputInfo.Product.Item(), product.Count()+inputInfo.Product.Count()))
+				changes = append(changes,
+					slotChange{slot: 0, it: input.Grow(-1)},
+					slotChange{slot: 2, it: item.NewStack(inputInfo.Product.Item(), product.Count()+inputInfo.Product.Count())},
+				)
 
 				// Calculate the amount of experience to grant. Round the experience down to the nearest integer.
 				// The remaining XP is a chance to be granted an additional experience point.
@@ -262,11 +278,11 @@ func (s *smelter) tickSmelting(requirement, decrement time.Duration, lit bool, s
 		s.cookDuration -= decrement
 	}
 
-	// Update the viewers on the new durations.
-	for v := range s.viewers {
-		v.ViewFurnaceUpdate(prevCookDuration, s.cookDuration, prevRemainingDuration, s.remainingDuration, prevMaxDuration, s.maxDuration)
+	viewers := slices.Collect(maps.Keys(s.viewers))
+	cookDuration, remainingDuration, maxDuration := s.cookDuration, s.remainingDuration, s.maxDuration
+	return lit, changes, func() {
+		for _, v := range viewers {
+			v.ViewFurnaceUpdate(prevCookDuration, cookDuration, prevRemainingDuration, remainingDuration, prevMaxDuration, maxDuration)
+		}
 	}
-
-	s.mu.Unlock()
-	return lit
 }

@@ -2,6 +2,7 @@ package world
 
 import (
 	"context"
+	"fmt"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -143,6 +144,164 @@ func TestSynchronousAdvanceTickTicksViewerlessBlockEntities(t *testing.T) {
 	w.AdvanceTick()
 	if tb.ticks == 0 {
 		t.Fatal("expected block entity to tick")
+	}
+}
+
+// The Provider must stay open until every World sharing it closed, regardless
+// of the order in which they close.
+func TestProviderClosedByLastWorld(t *testing.T) {
+	p := &closeCountProvider{NopProvider: NopProvider{Set: defaultSettings()}}
+	first, second := Config{Provider: p}.New(), Config{Provider: p, Dim: Nether}.New()
+
+	_ = first.Close()
+	if n := p.closes.Load(); n != 0 {
+		t.Fatalf("provider closed %v times while a world still used it", n)
+	}
+	_ = second.Close()
+	if n := p.closes.Load(); n != 1 {
+		t.Fatalf("provider closed %v times after all worlds closed, want 1", n)
+	}
+}
+
+// Sharing Settings with a World that uses another Provider must not keep a
+// Provider open.
+func TestProviderClosedWhileSettingsShared(t *testing.T) {
+	p := &closeCountProvider{NopProvider: NopProvider{Set: defaultSettings()}}
+	first, second := Config{Provider: p}.New(), Config{Provider: NopProvider{Set: p.Settings()}}.New()
+
+	_ = first.Close()
+	if n := p.closes.Load(); n != 1 {
+		t.Fatalf("provider closed %v times after its only world closed, want 1", n)
+	}
+	_ = second.Close()
+	if n := p.closes.Load(); n != 1 {
+		t.Fatalf("provider closed %v times after an unrelated world closed, want 1", n)
+	}
+}
+
+// Providers that cannot be compared must be closed by their last World too,
+// including those of a comparable type that hold a value that is not.
+func TestIncomparableProviderClosedWithWorld(t *testing.T) {
+	for name, extra := range map[string]any{"comparable": 0, "incomparable": []int{}} {
+		for n := 1; n <= 2; n++ {
+			t.Run(fmt.Sprintf("%v/%v worlds", name, n), func(t *testing.T) {
+				p := &closeCountProvider{NopProvider: NopProvider{Set: defaultSettings()}}
+				worlds := make([]*World, n)
+				for i := range worlds {
+					worlds[i] = Config{Provider: wrappingProvider{Provider: p, extra: extra}}.New()
+				}
+				for i, w := range worlds {
+					if closes := p.closes.Load(); closes != 0 {
+						t.Fatalf("provider closed after %v of %v worlds", i, n)
+					}
+					_ = w.Close()
+				}
+				if closes := p.closes.Load(); closes != 1 {
+					t.Fatalf("provider closed %v times, want 1", closes)
+				}
+			})
+		}
+	}
+}
+
+// Viewers must end up with the time cycle that was set last.
+func TestTimeCycleNotificationsInOrder(t *testing.T) {
+	w := Config{Synchronous: true}.New()
+	defer w.Close()
+	v := &timeCycleViewer{}
+	NewLoader(1, w, v)
+
+	var last atomic.Bool
+	stopping, started := make(chan struct{}), make(chan struct{})
+	v.f = func(cycle bool) {
+		if cycle {
+			defer close(started)
+		} else {
+			// Give StartTime the chance to overtake this notification.
+			close(stopping)
+			select {
+			case <-started:
+			case <-time.After(50 * time.Millisecond):
+			}
+		}
+		last.Store(cycle)
+	}
+	stopped := make(chan struct{})
+	go func() {
+		w.StopTime()
+		close(stopped)
+	}()
+	<-stopping
+	w.StartTime()
+	<-stopped
+
+	if last.Load() != w.TimeCycle() {
+		t.Fatalf("last time cycle sent to viewer = %v, want %v", last.Load(), w.TimeCycle())
+	}
+}
+
+// Viewers must be able to read the World's settings when notified.
+func TestStopTimeDoesNotHoldSettingsForViewers(t *testing.T) {
+	w := Config{Synchronous: true}.New()
+	v := &timeCycleViewer{}
+	NewLoader(1, w, v)
+	v.f = func(bool) { w.TimeCycle() }
+
+	done := make(chan struct{})
+	go func() {
+		w.StopTime()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("StopTime deadlocked with a viewer reading the time cycle")
+	}
+	_ = w.Close()
+}
+
+// The weather may be stopped from any goroutine, unlike the World's own random
+// source, which belongs to its owner.
+func TestStopWeatherDuringTransaction(t *testing.T) {
+	w := New()
+	defer w.Close()
+
+	tx := w.exec(func(tx *Tx) {
+		for range 1000 {
+			tx.World().r.IntN(10)
+		}
+	})
+	for range 1000 {
+		w.StartThundering(time.Minute)
+		w.StopThundering()
+		w.StopRaining()
+	}
+	<-tx
+}
+
+type closeCountProvider struct {
+	NopProvider
+	closes atomic.Int32
+}
+
+func (p *closeCountProvider) Close() error {
+	p.closes.Add(1)
+	return nil
+}
+
+type wrappingProvider struct {
+	Provider
+	extra any
+}
+
+type timeCycleViewer struct {
+	NopViewer
+	f func(cycle bool)
+}
+
+func (v *timeCycleViewer) ViewTimeCycle(cycle bool) {
+	if v.f != nil {
+		v.f(cycle)
 	}
 }
 

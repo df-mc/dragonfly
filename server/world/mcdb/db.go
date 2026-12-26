@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/df-mc/dragonfly/server/block/cube"
@@ -26,8 +27,10 @@ type DB struct {
 	conf Config
 	ldb  *leveldb.DB
 	dir  string
-	ldat *leveldat.Data
 	set  *world.Settings
+
+	mu   sync.Mutex // Guards ldat. Settings may be locked while mu is held, not vice versa.
+	ldat *leveldat.Data
 }
 
 // Open creates a new provider reading and writing from/to files under the path
@@ -54,8 +57,13 @@ func (db *DB) Settings() *world.Settings {
 	return db.set
 }
 
-// SaveSettings saves the world.Settings passed to the level.dat.
+// SaveSettings saves the world.Settings passed to the level.dat. It locks the
+// Settings, so the caller must not hold their lock.
 func (db *DB) SaveSettings(s *world.Settings) {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	s.Lock()
+	defer s.Unlock()
 	db.ldat.PutSettings(s)
 }
 
@@ -523,6 +531,8 @@ func (db *DB) NewColumnIterator(r *IteratorRange) *ColumnIterator {
 
 // Close closes the provider, saving any file that might need to be saved, such as the level.dat.
 func (db *DB) Close() error {
+	db.mu.Lock()
+	defer db.mu.Unlock()
 	db.ldat.LastPlayed = time.Now().Unix()
 
 	var ldat leveldat.LevelDat

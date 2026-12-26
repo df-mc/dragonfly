@@ -2,6 +2,8 @@ package chat
 
 import (
 	"github.com/google/uuid"
+	"maps"
+	"slices"
 	"sync"
 )
 
@@ -15,7 +17,9 @@ var Global = New()
 // implements the io.Writer and io.StringWriter interfaces. fmt.Fprintf and
 // fmt.Fprint may be used to write formatted messages to the chat.
 type Chat struct {
-	m           sync.Mutex
+	sendMu sync.Mutex // Held while sending a message. Locked before m.
+
+	m           sync.Mutex // Guards subscribers. Not held while calling a Subscriber.
 	subscribers map[uuid.UUID]Subscriber
 }
 
@@ -32,9 +36,9 @@ func (chat *Chat) Write(p []byte) (n int, err error) {
 
 // WriteString writes a string s to the chat.
 func (chat *Chat) WriteString(s string) (n int, err error) {
-	chat.m.Lock()
-	defer chat.m.Unlock()
-	for _, subscriber := range chat.subscribers {
+	chat.sendMu.Lock()
+	defer chat.sendMu.Unlock()
+	for _, subscriber := range chat.snapshot() {
 		subscriber.Message(s)
 	}
 	return len(s), nil
@@ -45,9 +49,9 @@ func (chat *Chat) WriteString(s string) (n int, err error) {
 // of subscribers if they implement Translator. Subscribers that do not
 // implement Translator have the fallback message sent.
 func (chat *Chat) Writet(t Translation, a ...any) {
-	chat.m.Lock()
-	defer chat.m.Unlock()
-	for _, subscriber := range chat.subscribers {
+	chat.sendMu.Lock()
+	defer chat.sendMu.Unlock()
+	for _, subscriber := range chat.snapshot() {
 		if translator, ok := subscriber.(Translator); ok {
 			translator.Messaget(t, a...)
 			continue
@@ -56,28 +60,39 @@ func (chat *Chat) Writet(t Translation, a ...any) {
 	}
 }
 
+// snapshot returns the current subscribers, so that they can be sent messages
+// without holding chat.m.
+func (chat *Chat) snapshot() []Subscriber {
+	chat.m.Lock()
+	defer chat.m.Unlock()
+	return slices.Collect(maps.Values(chat.subscribers))
+}
+
 // Subscribe adds a subscriber to the chat, sending it every message written to
 // the chat. In order to remove it again, use Chat.Unsubscribe().
 func (chat *Chat) Subscribe(s Subscriber) {
+	id := s.UUID()
 	chat.m.Lock()
 	defer chat.m.Unlock()
-	chat.subscribers[s.UUID()] = s
+	chat.subscribers[id] = s
 }
 
 // Subscribed checks if a subscriber is currently subscribed to the chat.
 func (chat *Chat) Subscribed(s Subscriber) bool {
+	id := s.UUID()
 	chat.m.Lock()
 	defer chat.m.Unlock()
-	_, ok := chat.subscribers[s.UUID()]
+	_, ok := chat.subscribers[id]
 	return ok
 }
 
 // Unsubscribe removes a subscriber from the chat, so that messages written to
 // the chat will no longer be sent to it.
 func (chat *Chat) Unsubscribe(s Subscriber) {
+	id := s.UUID()
 	chat.m.Lock()
 	defer chat.m.Unlock()
-	delete(chat.subscribers, s.UUID())
+	delete(chat.subscribers, id)
 }
 
 // Close closes the chat, removing all subscribers from it.

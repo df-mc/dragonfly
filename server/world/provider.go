@@ -1,6 +1,7 @@
 package world
 
 import (
+	"reflect"
 	"sync"
 
 	"github.com/df-mc/dragonfly/server/block/cube"
@@ -16,7 +17,8 @@ type Provider interface {
 	io.Closer
 	// Settings loads the settings for a World and returns them.
 	Settings() *Settings
-	// SaveSettings saves the settings of a World.
+	// SaveSettings saves the settings of a World. The World does not lock the
+	// Settings, which other Worlds may share, so implementations must do so.
 	SaveSettings(*Settings)
 
 	// LoadPlayerSpawnPosition loads the player spawn point if found, otherwise an error will be returned.
@@ -61,11 +63,42 @@ func (NopProvider) LoadPlayerSpawnPosition(uuid.UUID) (cube.Pos, bool, error) {
 func (NopProvider) SavePlayerSpawnPosition(uuid.UUID, cube.Pos) error { return nil }
 func (NopProvider) Close() error                                      { return nil }
 
-// lockedProvider wraps a Provider, serialising all calls for providers that
-// are not safe for concurrent use.
+// lockedProvider wraps the Provider of a single World, serialising all calls
+// for providers that are not safe for concurrent use.
 type lockedProvider struct {
-	mu sync.Mutex
-	p  Provider
+	mu  sync.Mutex
+	p   Provider
+	s   *Settings
+	key any // Identifies p in s.providerUsers.
+}
+
+// newLockedProvider wraps p and registers its World as a user of p until the
+// lockedProvider is closed. s must be the Settings that the World got from p:
+// it scopes the reference count and identifies p if it cannot be compared.
+func newLockedProvider(p Provider, s *Settings) *lockedProvider {
+	l := &lockedProvider{p: p, s: s, key: s}
+	if reflect.ValueOf(p).Comparable() {
+		l.key = p
+	}
+	s.providerMu.Lock()
+	defer s.providerMu.Unlock()
+	if s.providerUsers == nil {
+		s.providerUsers = make(map[any]int)
+	}
+	s.providerUsers[l.key]++
+	return l
+}
+
+// release removes the World as a user of the wrapped Provider and returns
+// whether it has no users left.
+func (l *lockedProvider) release() bool {
+	l.s.providerMu.Lock()
+	defer l.s.providerMu.Unlock()
+	if l.s.providerUsers[l.key]--; l.s.providerUsers[l.key] > 0 {
+		return false
+	}
+	delete(l.s.providerUsers, l.key)
+	return true
 }
 
 func (l *lockedProvider) Settings() *Settings {
@@ -104,8 +137,12 @@ func (l *lockedProvider) StoreColumn(pos ChunkPos, dim Dimension, col *chunk.Col
 	return l.p.StoreColumn(pos, dim, col)
 }
 
+// Close closes the wrapped Provider if no other World uses it.
 func (l *lockedProvider) Close() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if !l.release() {
+		return nil
+	}
 	return l.p.Close()
 }
