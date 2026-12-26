@@ -18,6 +18,8 @@ type PortalTravelComputer struct {
 	Instantaneous func(source, target world.Dimension) bool
 	// Teleport teleports the entity to the final portal position. If nil, Traveller.Teleport is used.
 	Teleport func(e Traveller, pos mgl64.Vec3)
+	// Depart is called right before the entity is removed from the world it travels from. It may be nil.
+	Depart func(e world.Entity, tx *world.Tx)
 	// SpawnPoint returns the position the entity arrives at when returning from the End; if nil the world spawn is used.
 	SpawnPoint func(tx *world.Tx) mgl64.Vec3
 	// Player specifies if the entity is a player. Players arrive one block lower on the End platform than other
@@ -169,7 +171,7 @@ func (t *PortalTravelComputer) travel(e Traveller, tx *world.Tx, destination *wo
 	t.travelling, t.timedOut, t.awaitingTravel = true, true, false
 	t.mu.Unlock()
 
-	handle := tx.RemoveEntity(e)
+	handle := t.depart(e, tx)
 	if handle == nil {
 		t.mu.Lock()
 		t.travelling, t.timedOut = false, false
@@ -207,7 +209,7 @@ func (t *PortalTravelComputer) travelQueued(e Traveller, tx *world.Tx, destinati
 			t.mu.Unlock()
 			return
 		}
-		handle := tx.RemoveEntity(e)
+		handle := t.depart(e, tx)
 		if handle == nil {
 			t.mu.Lock()
 			t.travelling, t.timedOut = false, false
@@ -216,6 +218,14 @@ func (t *PortalTravelComputer) travelQueued(e Traveller, tx *world.Tx, destinati
 		}
 		go t.transfer(handle, source, destination, origin, pos, sourceDim, destinationDim)
 	})
+}
+
+// depart removes the entity from the world it travels from.
+func (t *PortalTravelComputer) depart(e world.Entity, tx *world.Tx) *world.EntityHandle {
+	if t.Depart != nil {
+		t.Depart(e, tx)
+	}
+	return tx.RemoveEntity(e)
 }
 
 // transfer adds the removed entity to the destination world at the arrival position. If no destination portal was

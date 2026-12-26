@@ -1172,7 +1172,7 @@ func (s *Session) CloseContainer(tx *world.Tx) {
 
 // OpenBlockContainer ...
 func (s *Session) OpenBlockContainer(pos cube.Pos, tx *world.Tx) {
-	if s.containerOpened.Load() && *s.openedPos.Load() == pos {
+	if s.containerPresent(tx) && *s.openedPos.Load() == pos {
 		return
 	}
 	s.closeCurrentContainer(tx, false)
@@ -1191,30 +1191,12 @@ func (s *Session) OpenBlockContainer(pos cube.Pos, tx *world.Tx) {
 		inv := inventory.New(1, nil)
 		s.openedWindow.Store(inv)
 		s.openedPos.Store(&pos)
+		s.openedWorld.Store(tx.World())
 	}
 
-	var containerType byte
-	switch b := b.(type) {
-	case block.CraftingTable:
-		containerType = protocol.ContainerTypeWorkbench
-	case block.EnchantingTable:
-		containerType = protocol.ContainerTypeEnchantment
-	case block.Anvil:
-		containerType = protocol.ContainerTypeAnvil
-	case block.Beacon:
-		containerType = protocol.ContainerTypeBeacon
-	case block.Lectern:
-		containerType = protocol.ContainerTypeLectern
-	case block.Loom:
-		containerType = protocol.ContainerTypeLoom
-	case block.Grindstone:
-		containerType = protocol.ContainerTypeGrindstone
-	case block.Stonecutter:
-		containerType = protocol.ContainerTypeStonecutter
-	case block.SmithingTable:
-		containerType = protocol.ContainerTypeSmithingTable
-	case block.EnderChest:
-		b.AddViewer(tx, pos)
+	containerType, _ := blockContainerType(b)
+	if enderChest, ok := b.(block.EnderChest); ok {
+		enderChest.AddViewer(tx, pos)
 
 		s.openedWindow.Store(s.enderChest)
 		defer s.sendInv(s.enderChest, uint32(nextID))
@@ -1229,6 +1211,34 @@ func (s *Session) OpenBlockContainer(pos cube.Pos, tx *world.Tx) {
 	})
 }
 
+// blockContainerType returns the container type used to open a block that has a window, but that is not a
+// block.Container. It returns false if the block has no such window.
+func blockContainerType(b world.Block) (byte, bool) {
+	switch b.(type) {
+	case block.CraftingTable:
+		return protocol.ContainerTypeWorkbench, true
+	case block.EnchantingTable:
+		return protocol.ContainerTypeEnchantment, true
+	case block.Anvil:
+		return protocol.ContainerTypeAnvil, true
+	case block.Beacon:
+		return protocol.ContainerTypeBeacon, true
+	case block.Lectern:
+		return protocol.ContainerTypeLectern, true
+	case block.Loom:
+		return protocol.ContainerTypeLoom, true
+	case block.Grindstone:
+		return protocol.ContainerTypeGrindstone, true
+	case block.Stonecutter:
+		return protocol.ContainerTypeStonecutter, true
+	case block.SmithingTable:
+		return protocol.ContainerTypeSmithingTable, true
+	case block.EnderChest:
+		return protocol.ContainerTypeContainer, true
+	}
+	return 0, false
+}
+
 // openNormalContainer opens a normal container that can hold items in it server-side.
 func (s *Session) openNormalContainer(b block.Container, pos cube.Pos, tx *world.Tx) {
 	b.AddViewer(s, tx, pos) // Paired chests might update the block here.
@@ -1239,6 +1249,7 @@ func (s *Session) openNormalContainer(b block.Container, pos cube.Pos, tx *world
 	inv := b.Inventory(tx, pos)
 	s.openedWindow.Store(inv)
 	s.openedPos.Store(&pos)
+	s.openedWorld.Store(tx.World())
 
 	var containerType byte
 	switch b.(type) {
@@ -1411,6 +1422,7 @@ func (s *Session) closeWindow(clientRequested bool) bool {
 
 	s.openedContainerID.Store(0)
 	s.openedWindow.Store(inventory.New(1, nil))
+	s.openedWorld.Store(nil)
 	if !clientRequested {
 		s.writePacket(&packet.ContainerClose{
 			WindowID:      windowID,

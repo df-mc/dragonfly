@@ -1011,6 +1011,7 @@ func (p *Player) respawn(f func(p *Player)) {
 	p.Handler().HandleRespawn(p, &pos, &w)
 
 	sess := p.session()
+	sess.CloseContainer(p.tx)
 	src := p.tx.World()
 	handle := p.tx.RemoveEntity(p)
 	// restore re-adds the player through tx and finishes with f or the normal
@@ -2660,6 +2661,7 @@ func (p *Player) Latency() time.Duration {
 
 // Tick ticks the entity, performing actions such as checking if the player is still breaking a block.
 func (p *Player) Tick(tx *world.Tx, current int64) {
+	p.session().CloseInvalidContainer(tx, p)
 	if p.Dead() {
 		return
 	}

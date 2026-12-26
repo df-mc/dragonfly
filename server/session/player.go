@@ -12,6 +12,7 @@ import (
 	_ "unsafe" // Imported for compiler directives.
 
 	"github.com/df-mc/dragonfly/server/block"
+	"github.com/df-mc/dragonfly/server/block/cube"
 	"github.com/df-mc/dragonfly/server/entity"
 	"github.com/df-mc/dragonfly/server/entity/effect"
 	"github.com/df-mc/dragonfly/server/item"
@@ -67,16 +68,52 @@ func (s *Session) StartShowingEntity(e world.Entity) {
 
 // closeCurrentContainer closes the container the player might currently have open.
 func (s *Session) closeCurrentContainer(tx *world.Tx, clientRequested bool) {
+	w := s.openedWorld.Load()
 	if !s.closeWindow(clientRequested) {
 		return
 	}
-
 	pos := *s.openedPos.Load()
+	if w != tx.World() {
+		// The player already left the world of the container, so it can no longer be accessed through tx.
+		w.Do(func(tx *world.Tx) { s.stopViewingContainer(tx, pos) })
+		return
+	}
+	s.stopViewingContainer(tx, pos)
+}
+
+// stopViewingContainer removes the session as viewer of the container at the position passed, if there is any.
+func (s *Session) stopViewingContainer(tx *world.Tx, pos cube.Pos) {
 	b := tx.Block(pos)
 	if container, ok := b.(block.Container); ok {
 		container.RemoveViewer(s, tx, pos)
 	} else if enderChest, ok := b.(block.EnderChest); ok {
 		enderChest.RemoveViewer(tx, pos)
+	}
+}
+
+// CloseInvalidContainer closes the container currently open if it no longer exists or if c is unable to reach it.
+func (s *Session) CloseInvalidContainer(tx *world.Tx, c Controllable) {
+	if !s.containerOpened.Load() || canReach(c, s.openedPos.Load().Vec3Centre()) && s.containerPresent(tx) {
+		return
+	}
+	s.closeCurrentContainer(tx, false)
+}
+
+// containerPresent checks if a container is open and if it still exists in the world of the transaction passed.
+func (s *Session) containerPresent(tx *world.Tx) bool {
+	if !s.containerOpened.Load() || s.openedWorld.Load() != tx.World() {
+		return false
+	}
+	pos, inv := *s.openedPos.Load(), s.openedWindow.Load()
+	switch b := tx.Block(pos).(type) {
+	case block.Container:
+		// Replacing a container or (un)pairing a chest results in a different inventory.
+		return b.Inventory(tx, pos) == inv
+	case block.EnderChest:
+		return s.enderChest == inv
+	default:
+		containerType, ok := blockContainerType(b)
+		return ok && s.openedContainerID.Load() == uint32(containerType)
 	}
 }
 
@@ -289,8 +326,48 @@ type smelter interface {
 	ResetExperience() int
 }
 
+// inventorySlot is a slot in an inventory. Two values are equal only if they refer to the same slot, unlike container
+// IDs, of which several may refer to the same inventory.
+type inventorySlot struct {
+	inv  *inventory.Inventory
+	slot int
+}
+
+// resolveSlot resolves the inventory slot that a stack request slot refers to.
+func (s *Session) resolveSlot(slot protocol.StackRequestSlotInfo, tx *world.Tx) (inventorySlot, error) {
+	inv, ok := s.invByID(int32(slot.Container.ContainerID), tx)
+	if !ok {
+		return inventorySlot{}, fmt.Errorf("unable to find container with ID %v", slot.Container.ContainerID)
+	}
+	if inv == s.offHand {
+		// The client uses slot 1 for the off-hand, but the inventory only has a single slot.
+		return inventorySlot{inv: inv}, nil
+	}
+	return inventorySlot{inv: inv, slot: int(slot.Slot)}, nil
+}
+
+// canSet checks if the slot accepts the item stack passed.
+func (slot inventorySlot) canSet(it item.Stack) bool {
+	return slot.inv.CanSet(slot.slot, it)
+}
+
+// resolveDistinctSlots resolves the slots that an item is moved between. An error is returned if both are the same slot,
+// even if the container IDs differ, because moving an item onto itself would duplicate it.
+func (s *Session) resolveDistinctSlots(from, to protocol.StackRequestSlotInfo, tx *world.Tx) (source, destination inventorySlot, err error) {
+	if source, err = s.resolveSlot(from, tx); err != nil {
+		return source, destination, err
+	}
+	if destination, err = s.resolveSlot(to, tx); err != nil {
+		return source, destination, err
+	}
+	if source == destination {
+		return source, destination, fmt.Errorf("source and destination are the same slot %v", source.slot)
+	}
+	return source, destination, nil
+}
+
 // invByID attempts to return an inventory by the ID passed. If found, the inventory is returned and the bool
-// returned is true.
+// returned is true. Inventories of a container are only found as long as that container is present.
 func (s *Session) invByID(id int32, tx *world.Tx) (*inventory.Inventory, bool) {
 	switch id {
 	case protocol.ContainerCraftingInput, protocol.ContainerCreatedOutput, protocol.ContainerCursor:
@@ -305,7 +382,7 @@ func (s *Session) invByID(id int32, tx *world.Tx) (*inventory.Inventory, bool) {
 		// Armour inventory.
 		return s.armour.Inventory(), true
 	default:
-		if !s.containerOpened.Load() {
+		if !s.containerPresent(tx) {
 			return nil, false
 		}
 		switch id {

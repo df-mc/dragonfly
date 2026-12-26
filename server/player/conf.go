@@ -97,6 +97,9 @@ func (cfg Config) Apply(data *world.EntityData) {
 		Teleport: func(e entity.Traveller, pos mgl64.Vec3) {
 			e.(*Player).forceTeleport(pos)
 		},
+		Depart: func(e world.Entity, tx *world.Tx) {
+			e.(*Player).session().CloseContainer(tx)
+		},
 		SpawnPoint: func(tx *world.Tx) mgl64.Vec3 {
 			// Use the player's spawn only while its bed still exists and is unobstructed, like respawning.
 			pos := tx.World().PlayerSpawn(playerUUID)
