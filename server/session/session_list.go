@@ -76,14 +76,11 @@ func (l *List) lookup(id uuid.UUID) (*Session, bool) {
 
 func (l *List) sendSessionTo(s, to *Session) {
 	runtimeID := uint64(selfEntityRuntimeID)
-
-	to.entityMutex.Lock()
 	if s != to {
-		to.currentEntityRuntimeID += 1
-		runtimeID = to.currentEntityRuntimeID
+		runtimeID = world_handleRuntimeID(s.ent)
 	}
+	to.entityMutex.Lock()
 	to.entityRuntimeIDs[s.ent] = runtimeID
-	to.entities[runtimeID] = s.ent
 	to.entityMutex.Unlock()
 
 	to.writePacket(&packet.PlayerList{

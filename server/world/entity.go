@@ -48,6 +48,11 @@ type EntityHandle struct {
 	id uuid.UUID
 	t  EntityType
 
+	// runtimeID identifies the entity to every session except the one that controls it.
+	runtimeID uint64
+	// movement holds the last movement encoded for the entity, so that all sessions viewing it can send the same bytes.
+	movement atomic.Value
+
 	cond         *sync.Cond
 	worldless    *atomic.Bool
 	weakTxActive bool
@@ -98,6 +103,7 @@ func (opts EntitySpawnOpts) New(t EntityType, conf EntityConfig) *EntityHandle {
 	handle := &EntityHandle{
 		id:        opts.ID,
 		t:         t,
+		runtimeID: nextRuntimeID(),
 		cond:      sync.NewCond(&sync.Mutex{}),
 		worldless: &atomic.Bool{},
 		closed:    make(chan struct{}),
@@ -123,6 +129,7 @@ func NewEntity(t EntityType, conf EntityConfig) *EntityHandle {
 func entityFromData(t EntityType, id int64, data map[string]any) *EntityHandle {
 	handle := &EntityHandle{
 		t:         t,
+		runtimeID: nextRuntimeID(),
 		cond:      sync.NewCond(&sync.Mutex{}),
 		worldless: &atomic.Bool{},
 		closed:    make(chan struct{}),
@@ -132,6 +139,31 @@ func entityFromData(t EntityType, id int64, data map[string]any) *EntityHandle {
 	handle.decodeNBT(data)
 	t.DecodeNBT(data, &handle.data)
 	return handle
+}
+
+// handleCount is the number of EntityHandles created by the process.
+var handleCount atomic.Uint64
+
+// nextRuntimeID returns a runtime ID unique within the process. It is at least 2, because sessions use 1 for the entity
+// that they control and 0 for unknown entities.
+func nextRuntimeID() uint64 {
+	return handleCount.Add(1) + 1
+}
+
+// handleRuntimeID returns the runtime ID shared by all sessions viewing the entity.
+// noinspection GoUnusedFunction
+//
+//lint:ignore U1000 Function is used through compiler directives.
+func handleRuntimeID(e *EntityHandle) uint64 {
+	return e.runtimeID
+}
+
+// handleMovement returns the value holding the last movement encoded for the entity.
+// noinspection GoUnusedFunction
+//
+//lint:ignore U1000 Function is used through compiler directives.
+func handleMovement(e *EntityHandle) *atomic.Value {
+	return &e.movement
 }
 
 // Type returns the EntityType of the EntityHandle.

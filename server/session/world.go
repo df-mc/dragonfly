@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"image/color"
+	"math"
 	"math/rand/v2"
 	"strings"
 	"time"
@@ -21,6 +22,7 @@ import (
 	"github.com/go-gl/mathgl/mgl32"
 	"github.com/go-gl/mathgl/mgl64"
 	"github.com/google/uuid"
+	"github.com/sandertv/gophertunnel/minecraft"
 	"github.com/sandertv/gophertunnel/minecraft/nbt"
 	"github.com/sandertv/gophertunnel/minecraft/protocol"
 	"github.com/sandertv/gophertunnel/minecraft/protocol/packet"
@@ -58,19 +60,11 @@ func (s *Session) ViewEntity(e world.Entity) {
 	if s.entityHidden(e) {
 		return
 	}
-	var runtimeID uint64
-
-	_, controllable := e.(Controllable)
+	runtimeID := world_handleRuntimeID(e.H())
 
 	s.entityMutex.Lock()
-	if id, ok := s.entityRuntimeIDs[e.H()]; ok && controllable {
-		runtimeID = id
-	} else {
-		s.currentEntityRuntimeID += 1
-		runtimeID = s.currentEntityRuntimeID
-		s.entityRuntimeIDs[e.H()] = runtimeID
-		s.entities[runtimeID] = e.H()
-	}
+	s.entityRuntimeIDs[e.H()] = runtimeID
+	s.entities[runtimeID] = e.H()
 	s.entityMutex.Unlock()
 
 	yaw, pitch := e.Rotation().Elem()
@@ -182,14 +176,16 @@ func (s *Session) HideEntity(e world.Entity) {
 	}
 
 	s.entityMutex.Lock()
-	id, ok := s.entityRuntimeIDs[e.H()]
+	id := s.entityRuntimeIDs[e.H()]
+	_, shown := s.entities[id]
+	delete(s.entities, id)
 	if _, controllable := e.(Controllable); !controllable {
+		// Players stay known to the client, because they may still be in its player list.
 		delete(s.entityRuntimeIDs, e.H())
-		delete(s.entities, id)
 	}
 	s.entityMutex.Unlock()
-	if !ok {
-		// The entity was already removed some other way. We don't need to send a packet.
+	if !shown {
+		// The entity was not shown or was already removed some other way. We don't need to send a packet.
 		return
 	}
 	s.writePacket(&packet.RemoveActor{EntityUniqueID: int64(id)})
@@ -221,12 +217,56 @@ func (s *Session) viewEntityAbsoluteMovement(id uint64, e world.Entity, pos mgl6
 	if authoritative {
 		flags |= packet.MoveFlagTeleport
 	}
-	s.writePacket(&packet.MoveActorAbsolute{
+	pk := packet.MoveActorAbsolute{
 		EntityRuntimeID: id,
 		Position:        vec64To32(pos.Add(entityOffset(e))),
 		Rotation:        vec64To32(mgl64.Vec3{rot.Pitch(), rot.Yaw(), rot.Yaw()}),
 		Flags:           flags,
-	})
+	}
+	if s.rawConn != nil && id > selfEntityRuntimeID {
+		s.writePacket(encodeMovement(e.H(), pk))
+		return
+	}
+	// The connection may convert the packet, or the runtime ID is specific to this session, so it can't be shared. The
+	// packet is copied so that it is only moved to the heap here.
+	unshared := pk
+	s.writePacket(&unshared)
+}
+
+// encodedMovement is a movement packet encoded using the latest protocol. It is shared between sessions and must not be
+// modified.
+type encodedMovement struct {
+	packet.MoveActorAbsolute
+	buf [32]byte
+	raw []byte
+}
+
+// encodeMovement encodes a movement of the entity. The last encoded movement of the entity is returned if it is equal,
+// so that a movement is encoded only once for all viewers.
+func encodeMovement(e *world.EntityHandle, pk packet.MoveActorAbsolute) *encodedMovement {
+	last := world_handleMovement(e)
+	if m, ok := last.Load().(*encodedMovement); ok && sameMovement(m.MoveActorAbsolute, pk) {
+		return m
+	}
+	m := &encodedMovement{MoveActorAbsolute: pk}
+	b := bytes.NewBuffer(m.buf[:0])
+	_ = (&packet.Header{PacketID: m.ID()}).Write(b)
+	m.Marshal(minecraft.DefaultProtocol.NewWriter(b, 0))
+	m.raw = b.Bytes()[:b.Len():b.Len()]
+	last.Store(m)
+	return m
+}
+
+// sameMovement reports whether a and b encode to identical wire bytes, comparing float32 fields by bit pattern so +0
+// and -0 are distinguished.
+func sameMovement(a, b packet.MoveActorAbsolute) bool {
+	return a.EntityRuntimeID == b.EntityRuntimeID && a.Flags == b.Flags &&
+		math.Float32bits(a.Position[0]) == math.Float32bits(b.Position[0]) &&
+		math.Float32bits(a.Position[1]) == math.Float32bits(b.Position[1]) &&
+		math.Float32bits(a.Position[2]) == math.Float32bits(b.Position[2]) &&
+		math.Float32bits(a.Rotation[0]) == math.Float32bits(b.Rotation[0]) &&
+		math.Float32bits(a.Rotation[1]) == math.Float32bits(b.Rotation[1]) &&
+		math.Float32bits(a.Rotation[2]) == math.Float32bits(b.Rotation[2])
 }
 
 // ViewEntityVelocity ...
@@ -285,12 +325,7 @@ func (s *Session) ViewEntityTeleport(e world.Entity, position mgl64.Vec3) {
 		})
 		return
 	}
-	s.writePacket(&packet.MoveActorAbsolute{
-		EntityRuntimeID: id,
-		Position:        vec64To32(position.Add(entityOffset(e))),
-		Rotation:        vec64To32(mgl64.Vec3{pitch, yaw, yaw}),
-		Flags:           packet.MoveFlagTeleport,
-	})
+	s.viewEntityAbsoluteMovement(id, e, position, e.Rotation(), false, true)
 }
 
 // ViewEntityItems ...
