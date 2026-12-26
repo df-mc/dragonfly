@@ -59,6 +59,15 @@ func (tx *Tx) DeferErr(f func(tx *Tx) error) *Task {
 	return tx.deferTask(f)
 }
 
+// HasDeferred reports whether callbacks scheduled using Defer or DeferErr are
+// waiting for the current callback to complete.
+func (tx *Tx) HasDeferred() bool {
+	if tx.closed {
+		panic("world.Tx: use of transaction after transaction finishes is not permitted")
+	}
+	return len(tx.deferred) > 0
+}
+
 // Range returns the lower and upper bounds of the World that the Tx is
 // operating on.
 func (tx *Tx) Range() cube.Range {

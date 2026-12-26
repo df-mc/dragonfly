@@ -137,7 +137,8 @@ type Conn interface {
 	// RemoteAddr returns the remote network address.
 	RemoteAddr() net.Addr
 	// ReadPacket reads a packet.Packet from the Conn. An error is returned if a deadline was set that was
-	// exceeded or if the Conn was closed while awaiting a packet.
+	// exceeded or if the Conn was closed while awaiting a packet. ReadPacket may be called again before pk is handled,
+	// so pk must not be reused.
 	ReadPacket() (pk packet.Packet, err error)
 	// WritePacket writes a packet.Packet to the Conn. An error is returned if the Conn was closed before sending the
 	// packet.
@@ -378,8 +379,8 @@ func (s *Session) close(tx *world.Tx, c Controllable) {
 // eventually.
 func (s *Session) CloseConnection() {
 	s.connOnce.Do(func() {
-		_ = s.conn.Close()
 		close(s.closeBackground)
+		_ = s.conn.Close()
 	})
 }
 
@@ -414,10 +415,18 @@ func (s *Session) ClientData() login.ClientData {
 	return s.conn.ClientData()
 }
 
+// maxPacketBatch is the maximum number of packets handled in one transaction and
+// the size of the queue they are read into.
+const maxPacketBatch = 16
+
 // handlePackets continuously handles incoming packets from the connection. It processes them accordingly.
-// Once the connection is closed, handlePackets will return.
+// Once the connection is closed, handlePackets will return. Packets read before the client closed it are still handled.
 func (s *Session) handlePackets() {
 	defer func() {
+		// Ensure the connection and reader goroutine are always closed even if
+		// both owner teardown calls are skipped (e.g. ErrEntityClosed or a
+		// read-only world close). Running last preserves disconnect packets.
+		defer s.CloseConnection()
 		// First close the Controllable. This might lead to a world change
 		// (player might be dead while disconnecting, in which case it will
 		// respawn first).
@@ -436,21 +445,86 @@ func (s *Session) handlePackets() {
 			s.conf.Log.Debug("close session: " + err.Error())
 		}
 	}()
-	for {
-		pk, err := s.conn.ReadPacket()
-		if err != nil {
+
+	queue, stop := make(chan packet.Packet, maxPacketBatch), make(chan struct{})
+	defer close(stop)
+	go s.readPackets(queue, stop)
+
+	var pk packet.Packet
+	handle := func(tx *world.Tx, c Controllable) error {
+		return s.handlePacketBatch(pk, queue, tx, c)
+	}
+	for pk = range queue {
+		if s.connectionClosed() {
 			return
 		}
-		err = s.withControllable(context.Background(), func(tx *world.Tx, c Controllable) error {
-			return s.handlePacket(pk, tx, c)
-		})
-		if err != nil {
+		if err := s.withControllable(context.Background(), handle); err != nil {
 			if sessionOwnerStopped(err) {
 				return
 			}
 			s.conf.Log.Debug("process packet: " + err.Error())
 			return
 		}
+	}
+}
+
+// readPackets reads packets from the connection into queue until the
+// connection fails or stop is closed, after which it closes queue.
+func (s *Session) readPackets(queue chan<- packet.Packet, stop <-chan struct{}) {
+	defer close(queue)
+	for {
+		select {
+		case <-stop:
+			return
+		default:
+		}
+		pk, err := s.conn.ReadPacket()
+		if err != nil {
+			return
+		}
+		select {
+		case queue <- pk:
+		case <-stop:
+			return
+		}
+	}
+}
+
+// handlePacketBatch handles pk and the packets already in queue, up to
+// maxPacketBatch. It never waits for a packet. The remaining packets are left
+// in queue if a packet has an effect that must complete before the next one is
+// handled in a new transaction, such as c leaving its world.
+func (s *Session) handlePacketBatch(pk packet.Packet, queue <-chan packet.Packet, tx *world.Tx, c Controllable) error {
+	version := s.ent.BindingVersion()
+	for n := 1; ; n++ {
+		if s.connectionClosed() {
+			return nil
+		}
+		if err := s.handlePacket(pk, tx, c); err != nil {
+			return err
+		}
+		if n == maxPacketBatch || tx.HasDeferred() || s.ent.BindingVersion() != version || s.connectionClosed() {
+			return nil
+		}
+		var ok bool
+		select {
+		case pk, ok = <-queue:
+			if !ok {
+				return nil
+			}
+		default:
+			return nil
+		}
+	}
+}
+
+// connectionClosed reports whether CloseConnection was called.
+func (s *Session) connectionClosed() bool {
+	select {
+	case <-s.closeBackground:
+		return true
+	default:
+		return false
 	}
 }
 
