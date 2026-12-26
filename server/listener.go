@@ -351,8 +351,13 @@ func logHTTPRequests(log *slog.Logger, next http.Handler) http.Handler {
 	})
 }
 
+// loginTimeout is how long a connection may take to authenticate. It does not
+// cover the download of resource packs.
+const loginTimeout = 10 * time.Second
+
 func listenerConfig(conf Config) minecraft.ListenConfig {
 	cfg := minecraft.ListenConfig{
+		LoginTimeout:           loginTimeout,
 		MaximumPlayers:         conf.MaxPlayers,
 		StatusProvider:         conf.StatusProvider,
 		AuthenticationDisabled: conf.AuthDisabled,

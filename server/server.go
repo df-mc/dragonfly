@@ -655,9 +655,13 @@ func (srv *Server) reserve(id uuid.UUID) (reason string, ok bool) {
 	return "", true
 }
 
-// startGame spawns the client of conn, giving up if the Server closes.
+// startGameTimeout is how long a client may take to spawn after it logged in.
+const startGameTimeout = time.Minute
+
+// startGame spawns the client of conn, giving up if it takes too long or if the
+// Server closes.
 func (srv *Server) startGame(ctx context.Context, conn session.Conn, data minecraft.GameData) error {
-	ctx, cancel := context.WithCancel(ctx)
+	ctx, cancel := context.WithTimeout(ctx, startGameTimeout)
 	defer cancel()
 	go func() {
 		select {

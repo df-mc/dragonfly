@@ -61,6 +61,23 @@ func TestLoginRefusedWhilePlayerDataInUse(t *testing.T) {
 	})
 }
 
+// A client that never finishes spawning must not hold its connection and UUID.
+func TestStalledSpawnTimesOut(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		_, l, _ := newTestServer(t, Config{})
+		stalled := newTestConn(uuid.New())
+		stalled.stall = true
+		l.conns <- stalled
+		time.Sleep(startGameTimeout + time.Second)
+		if !stalled.isClosed() {
+			t.Fatal("stalled connection was not closed")
+		}
+		if l.join(stalled.id).isClosed() {
+			t.Fatal("UUID of the stalled connection was not released")
+		}
+	})
+}
+
 // Closing a player at any point while it spawns must close it exactly like one
 // that did spawn.
 func TestCloseWhileSpawning(t *testing.T) {
@@ -288,9 +305,10 @@ func (l *testListener) Close() error {
 	return nil
 }
 
-// testConn is a client that spawns and then sends nothing.
+// testConn is a client that spawns, unless it stalls, and then sends nothing.
 type testConn struct {
 	id         uuid.UUID
+	stall      bool
 	closeDelay time.Duration
 
 	once   sync.Once
@@ -321,6 +339,9 @@ func (c *testConn) count(id uint32) int {
 }
 
 func (c *testConn) StartGameContext(ctx context.Context, _ minecraft.GameData) error {
+	if c.stall {
+		<-ctx.Done()
+	}
 	return ctx.Err()
 }
 
