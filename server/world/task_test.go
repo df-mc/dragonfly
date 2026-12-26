@@ -87,6 +87,53 @@ func TestCallRethrowsPanicWhenCancellationLoses(t *testing.T) {
 	}
 }
 
+// A callback that closes its own entity wakes the caller while still running.
+func TestCallRefAwaitsCallbackClosingEntity(t *testing.T) {
+	w := New()
+	defer w.Close()
+	h := NewEntity(taskTestEntityType{}, taskTestEntityConfig{})
+	<-w.exec(func(tx *Tx) { tx.AddEntity(h) })
+
+	got, err := CallRef(context.Background(), NewEntityRef[Entity](h), func(_ *Tx, e Entity) (int, error) {
+		_ = e.Close()
+		time.Sleep(20 * time.Millisecond)
+		return 1, nil
+	})
+	if got != 1 || err != nil {
+		t.Fatalf("CallRef = %v, %v, want 1, nil", got, err)
+	}
+}
+
+// A cancelled call must not wait for the owner to reach its queued transaction.
+func TestCallRefCancelledWhileOwnerBusy(t *testing.T) {
+	w := New()
+	defer w.Close()
+	h := NewEntity(taskTestEntityType{}, taskTestEntityConfig{})
+	<-w.exec(func(tx *Tx) { tx.AddEntity(h) })
+
+	release := make(chan struct{})
+	w.exec(func(*Tx) { <-release })
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	result := make(chan error, 1)
+	go func() {
+		_, err := CallRef(ctx, NewEntityRef[Entity](h), func(*Tx, Entity) (struct{}, error) {
+			t.Error("cancelled call ran")
+			return struct{}{}, nil
+		})
+		result <- err
+	}()
+	select {
+	case err := <-result:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("CallRef error = %v, want context.DeadlineExceeded", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("cancelled call waited for the busy owner")
+	}
+	close(release)
+}
+
 func TestDoCapturesPanic(t *testing.T) {
 	w := Config{Synchronous: true, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}.New()
 	t.Cleanup(func() { _ = w.Close() })

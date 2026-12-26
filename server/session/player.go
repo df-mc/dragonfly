@@ -667,6 +667,12 @@ func (s *Session) HandleInventories(tx *world.Tx, c Controllable, inv, offHand, 
 	s.ui = ui
 	s.ui.SlotFunc(s.uiInventoryFunc(tx, c))
 	s.heldSlot = heldSlot
+
+	// The Controllable is opened when added to a world and every tick after, so this catches world switches and position
+	// changes that were not viewed. The chunk loader may be locked here, so it must not be used.
+	if tx.World() != s.chunkWorld || c.Position() != s.chunkCentre {
+		s.chunksDirty.Store(true)
+	}
 }
 
 func (s *Session) broadcastInvFunc(tx *world.Tx, c Controllable) inventory.SlotFunc {

@@ -10,7 +10,7 @@ func (e *EntityHandle) Do(f func(tx *Tx, e Entity)) *Task {
 	return e.schedule(func(tx *Tx, e Entity) error {
 		f(tx, e)
 		return nil
-	})
+	}, false)
 }
 
 // DoAfter schedules f to run with the entity after delay, following the
@@ -25,28 +25,26 @@ func (e *EntityHandle) DoAfter(delay time.Duration, f func(tx *Tx, e Entity)) *T
 // schedule runs f on the entity's current world owner from a goroutine that
 // waits for the entity to be world-bound. It deliberately never enqueues onto
 // the current world directly: that would commit to one world and fail instead
-// of following the entity when it migrates.
-func (e *EntityHandle) schedule(f func(tx *Tx, e Entity) error) *Task {
+// of following the entity when it migrates. If inline is true, the calling
+// goroutine does that waiting itself. f may still be running when schedule
+// returns if it closes the entity, so callers must await the Task regardless.
+func (e *EntityHandle) schedule(f func(tx *Tx, e Entity) error, inline bool) *Task {
 	task := newTask()
 	if e == nil {
 		task.failIfPending(ErrEntityClosed)
 		return task
 	}
-	task.setCancel(e.wakeScheduled)
+	if !inline {
+		task.setCancel(e.wakeScheduled)
+	}
 	w := e.trackCloseSchedule(task)
 	if !task.pending() {
 		return task
 	}
-	run := func() {
-		if w != nil {
-			defer w.scheduling.Done()
-		}
+	if inline || e.currentWorldSynchronous() {
 		e.runScheduled(task, f, w)
-	}
-	if e.currentWorldSynchronous() {
-		run()
 	} else {
-		go run()
+		go e.runScheduled(task, f, w)
 	}
 	return task
 }
@@ -56,7 +54,7 @@ func (e *EntityHandle) schedule(f func(tx *Tx, e Entity) error) *Task {
 // current world's signals every iteration.
 func (e *EntityHandle) scheduleAfter(delay time.Duration, f func(tx *Tx, e Entity) error) *Task {
 	if delay <= 0 {
-		return e.schedule(f)
+		return e.schedule(f, false)
 	}
 	task := newTask()
 	if e == nil {
@@ -159,8 +157,12 @@ func (e *EntityHandle) currentWorldClosing() bool {
 
 // runScheduled executes the scheduled entity callback via execWorld with the
 // same completion model as scheduledTransaction: run, drain deferred work,
-// finish the task.
+// finish the task. allowedCloseWorld is the World returned by
+// trackCloseSchedule, or nil.
 func (e *EntityHandle) runScheduled(task *Task, f func(tx *Tx, e Entity) error, allowedCloseWorld *World) {
+	if allowedCloseWorld != nil {
+		defer allowedCloseWorld.scheduling.Done()
+	}
 	run := e.execWorld(func(tx *Tx, ent Entity) {
 		if !task.begin() {
 			return
