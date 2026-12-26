@@ -86,9 +86,20 @@ func (inv *Inventory) Item(slot int) (item.Stack, error) {
 	return inv.slots[slot], nil
 }
 
+// CanSet checks if a stack of items may be set to a specific slot in the inventory. It returns false if the slot is out
+// of range or if the SlotValidatorFunc of the inventory rejects the stack.
+func (inv *Inventory) CanSet(slot int, it item.Stack) bool {
+	inv.mu.RLock()
+	defer inv.mu.RUnlock()
+
+	inv.check()
+	return inv.validSlot(slot) && inv.validator(it, slot)
+}
+
 // SetItem sets a stack of items to a specific slot in the inventory. If an item is already present in the
 // slot, that item will be overwritten.
 // SetItem will return an error if the slot passed is out of range. (0 <= slot < inventory.Size())
+// SetItem does nothing if the SlotValidatorFunc of the inventory rejects the stack. Use CanSet to check this up front.
 func (inv *Inventory) SetItem(slot int, item item.Stack) error {
 	inv.mu.Lock()
 

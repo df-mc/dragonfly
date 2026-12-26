@@ -117,11 +117,10 @@ func (h *ItemStackRequestHandler) handleCraftRecipeOptional(a *protocol.CraftRec
 	}
 
 	// Ensure we have enough levels (or if we're in creative mode, ignore the cost) to perform the action.
-	level := co.ExperienceLevel()
-	if level < cost && !c {
-		return fmt.Errorf("not enough experience")
-	} else if !c {
-		co.SetExperienceLevel(level - cost)
+	if !c {
+		if err := h.spendLevels(cost, co); err != nil {
+			return err
+		}
 	}
 
 	// If we had a result item, we need to calculate the new anvil cost and update it on the item.
@@ -138,17 +137,19 @@ func (h *ItemStackRequestHandler) handleCraftRecipeOptional(a *protocol.CraftRec
 
 	// If we're not in creative mode, we have a 12% chance of the anvil degrading down one state. If that is the case, we
 	// need to play the related sound and update the block state. Otherwise, we play a regular anvil use sound.
-	if !c && rand.Float64() < 0.12 {
+	h.onResolve(func() {
+		if c || rand.Float64() >= 0.12 {
+			tx.PlaySound(pos.Vec3Centre(), sound.AnvilUse{})
+			return
+		}
 		damaged := anvil.Break()
 		if _, ok := damaged.(block.Air); ok {
 			tx.PlaySound(pos.Vec3Centre(), sound.AnvilBreak{})
 		} else {
 			tx.PlaySound(pos.Vec3Centre(), sound.AnvilUse{})
 		}
-		defer tx.SetBlock(pos, damaged, nil)
-	} else {
-		tx.PlaySound(pos.Vec3Centre(), sound.AnvilUse{})
-	}
+		tx.SetBlock(pos, damaged, nil)
+	})
 
 	h.setItemInSlot(protocol.StackRequestSlotInfo{
 		Container: protocol.FullContainerName{ContainerID: protocol.ContainerAnvilInput},

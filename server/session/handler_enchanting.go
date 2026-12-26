@@ -52,12 +52,9 @@ func (h *ItemStackRequestHandler) handleEnchant(a *protocol.CraftRecipeStackRequ
 
 	// If we don't have infinite resources, we need to deduct Lapis Lazuli and experience.
 	if !c.GameMode().CreativeInventory() {
-		// First ensure that the experience level is both underneath the requirement and the cost.
+		// First ensure that the experience level meets the requirement.
 		if c.ExperienceLevel() < requirement {
 			return fmt.Errorf("not enough levels to meet requirement")
-		}
-		if c.ExperienceLevel() < cost {
-			return fmt.Errorf("not enough levels to meet cost")
 		}
 
 		// Then ensure that the player has input Lapis Lazuli, and enough of it to meet the cost.
@@ -73,7 +70,9 @@ func (h *ItemStackRequestHandler) handleEnchant(a *protocol.CraftRecipeStackRequ
 		}
 
 		// Deduct the experience and Lapis Lazuli.
-		c.SetExperienceLevel(c.ExperienceLevel() - cost)
+		if err := h.spendLevels(cost, c); err != nil {
+			return err
+		}
 		h.setItemInSlot(protocol.StackRequestSlotInfo{
 			Container: protocol.FullContainerName{ContainerID: protocol.ContainerEnchantingMaterial},
 			Slot:      enchantingLapisSlot,
@@ -81,7 +80,7 @@ func (h *ItemStackRequestHandler) handleEnchant(a *protocol.CraftRecipeStackRequ
 	}
 
 	// Reset the enchantment seed so different enchantments can be selected.
-	c.ResetEnchantmentSeed()
+	h.onResolve(c.ResetEnchantmentSeed)
 
 	// Clear the existing input item, and apply the new item into the crafting result slot of the UI. The client will
 	// automatically move the item into the input slot.
