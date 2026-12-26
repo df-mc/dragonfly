@@ -1092,6 +1092,12 @@ func stripItemValues(v any) any {
 			s[i] = stripItemValues(val)
 		}
 		return s
+	case []map[string]any:
+		s := make([]map[string]any, len(v))
+		for i, val := range v {
+			s[i] = stripItemValues(val).(map[string]any)
+		}
+		return s
 	}
 	return v
 }
