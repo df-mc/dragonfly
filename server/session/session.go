@@ -66,9 +66,10 @@ type Session struct {
 	armour                       *inventory.Armour
 
 	// joinSkin is the first skin that the player joined with. It is sent on
-	// spawn for the player list, but otherwise updated immediately when the
-	// player is viewed.
-	joinSkin skin.Skin
+	// spawn for the player list. If skinChanged is set, the current skin of the
+	// player may differ and is sent whenever the player is viewed.
+	joinSkin    skin.Skin
+	skinChanged atomic.Bool
 
 	breakingPos cube.Pos
 

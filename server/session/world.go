@@ -79,7 +79,7 @@ func (s *Session) ViewEntity(e world.Entity) {
 	id := e.H().Type().EncodeEntity()
 	switch v := e.(type) {
 	case Controllable:
-		_, actualPlayer := s.list().lookup(v.UUID())
+		listed, actualPlayer := s.list().lookup(v.UUID())
 		if !actualPlayer {
 			s.writePacket(&packet.PlayerList{Entries: []protocol.PlayerListEntry{{
 				ActionType:     protocol.PlayerListActionAdd,
@@ -115,7 +115,9 @@ func (s *Session) ViewEntity(e world.Entity) {
 				ActionType: protocol.PlayerListActionRemove,
 				UUID:       v.UUID(),
 			}}})
-		} else {
+		} else if listed.ent != e.H() || listed.skinChanged.Load() {
+			// The player list only holds the skin that the player joined with. A later skin
+			// was sent to viewers at the time, which may not have included this Session.
 			s.ViewSkin(e)
 		}
 		return
@@ -1347,6 +1349,10 @@ func (s *Session) ViewEmote(player world.Entity, emote uuid.UUID) {
 // ViewSkin ...
 func (s *Session) ViewSkin(e world.Entity) {
 	if v, ok := e.(Controllable); ok {
+		if e.H() == s.ent {
+			// Players always view their own skin changes.
+			s.skinChanged.Store(true)
+		}
 		s.writePacket(&packet.PlayerSkin{
 			UUID: v.UUID(),
 			Skin: skinToProtocol(v.Skin()),
