@@ -33,15 +33,18 @@ func (f FireworkExplosion) EncodeNBT() map[string]any {
 
 // DecodeNBT ...
 func (f FireworkExplosion) DecodeNBT(data map[string]any) any {
-	f.Shape = FireworkShapes()[data["FireworkType"].(uint8)]
-	f.Twinkle = data["FireworkFlicker"].(uint8) == 1
-	f.Trail = data["FireworkTrail"].(uint8) == 1
+	if shape := int(nbtUint8(data, "FireworkType")); shape < len(FireworkShapes()) {
+		f.Shape = FireworkShapes()[shape]
+	}
+	f.Twinkle = nbtBool(data, "FireworkFlicker")
+	f.Trail = nbtBool(data, "FireworkTrail")
 
 	colours := data["FireworkColor"]
 	if diskColour, ok := colours.([1]uint8); ok {
 		f.Colour = invertColourID(int16(diskColour[0]))
-	} else if networkColours, ok := colours.([]any); ok {
-		f.Colour = invertColourID(int16(networkColours[0].(uint8)))
+	} else if networkColours, ok := colours.([]any); ok && len(networkColours) != 0 {
+		networkColour, _ := networkColours[0].(uint8)
+		f.Colour = invertColourID(int16(networkColour))
 	}
 
 	if fades, ok := data["FireworkFade"].([1]uint8); ok {

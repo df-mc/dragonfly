@@ -251,7 +251,9 @@ func readDisplay(m map[string]any, s *Stack) {
 		} else if lore, ok := display["Lore"].([]any); ok {
 			loreLines := make([]string, 0, len(lore))
 			for _, l := range lore {
-				loreLines = append(loreLines, l.(string))
+				if line, ok := l.(string); ok {
+					loreLines = append(loreLines, line)
+				}
 			}
 			*s = s.WithLore(loreLines...)
 		}
@@ -259,7 +261,7 @@ func readDisplay(m map[string]any, s *Stack) {
 }
 
 // readDragonflyData reads data written to the dragonflyData field in the NBT of an item and adds it to the Stack
-// passed.
+// passed. It panics if the data cannot be decoded, so that data of types not registered with gob is never silently lost.
 func readDragonflyData(m map[string]any, s *Stack) {
 	if customData, ok := m["dragonflyData"]; ok {
 		d, ok := customData.([]byte)

@@ -1467,6 +1467,14 @@ func blockPosFromProtocol(pos protocol.BlockPos) cube.Pos {
 	return cube.Pos{int(pos.X()), int(pos.Y()), int(pos.Z())}
 }
 
+// faceFromProtocol converts a block face sent by a client to a cube.Face. An error is returned if no such face exists.
+func faceFromProtocol(face int32) (cube.Face, error) {
+	if face < int32(cube.FaceDown) || face > int32(cube.FaceEast) {
+		return 0, fmt.Errorf("invalid block face %v", face)
+	}
+	return cube.Face(face), nil
+}
+
 // boolByte returns 1 if the bool passed is true, or 0 if it is false.
 func boolByte(b bool) uint8 {
 	if b {

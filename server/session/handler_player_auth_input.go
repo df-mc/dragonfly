@@ -12,6 +12,13 @@ import (
 	"github.com/sandertv/gophertunnel/minecraft/protocol/packet"
 )
 
+const (
+	// maxHorizontalPosition is the highest absolute X and Z coordinate accepted from a client.
+	maxHorizontalPosition = 30_000_000
+	// maxVerticalPosition is the highest absolute Y coordinate accepted from a client.
+	maxVerticalPosition = 100_000
+)
+
 // PlayerAuthInputHandler handles the PlayerAuthInput packet.
 type PlayerAuthInputHandler struct{}
 
@@ -29,17 +36,24 @@ func (h PlayerAuthInputHandler) handleMovement(pk *packet.PlayerAuthInput, s *Se
 	yaw, pitch := c.Rotation().Elem()
 	pos := c.Position()
 
-	reference := []float64{pitch, yaw, yaw, pos[0], pos[1], pos[2]}
+	reference := [...]float64{pitch, yaw, yaw, pos[0], pos[1] + 1.62, pos[2]}
+	limits := [...]float64{math.MaxFloat32, math.MaxFloat32, math.MaxFloat32, maxHorizontalPosition, maxVerticalPosition, maxHorizontalPosition}
+	var posReplaced bool
 	for i, v := range [...]*float32{&pk.Pitch, &pk.Yaw, &pk.HeadYaw, &pk.Position[0], &pk.Position[1], &pk.Position[2]} {
 		f := float64(*v)
-		if math.IsNaN(f) || math.IsInf(f, 1) || math.IsInf(f, 0) {
+		if math.IsNaN(f) || math.Abs(f) > limits[i] {
 			// Sometimes, the PlayerAuthInput packet is in fact sent with NaN/INF after being teleported (to another
 			// world), see #425. For this reason, we don't actually return an error if this happens, because this will
 			// result in the player being kicked. Just log it and replace the NaN value with the one we have tracked
-			// server-side.
-			s.conf.Log.Debug("process packet: PlayerAuthInput: found nan/inf values. assuming server-side values", "pos", fmt.Sprint(pk.Position), "yaw", pk.Yaw, "head-yaw", pk.HeadYaw, "pitch", pk.Pitch)
+			// server-side. Positions far outside of any world are treated the same way.
+			s.conf.Log.Debug("process packet: PlayerAuthInput: found nan/inf/out of range values. assuming server-side values", "pos", fmt.Sprint(pk.Position), "yaw", pk.Yaw, "head-yaw", pk.HeadYaw, "pitch", pk.Pitch)
 			*v = float32(reference[i])
+			posReplaced = posReplaced || i >= 3
 		}
+	}
+	if posReplaced && s.teleportPos.Load() != nil {
+		// The server-side position is that of the pending teleport, so using it would wrongly acknowledge the teleport.
+		return nil
 	}
 
 	pk.Position = pk.Position.Sub(mgl32.Vec3{0, 1.62}) // Sub the base offset of players from the pos.
@@ -167,7 +181,7 @@ func (h PlayerAuthInputHandler) handleUseItemData(data protocol.UseItemTransacti
 	defer s.swingingArm.Store(false)
 
 	held, _ := c.HeldItems()
-	if !held.Equal(stackToItem(s.br, data.HeldItem.Stack)) {
+	if !equalsClientItem(stackToItem(s.br, data.HeldItem.Stack), held) {
 		s.conf.Log.Debug("process packet: PlayerAuthInput: UseItemTransaction: mismatch between actual held item and client held item")
 		return nil
 	}

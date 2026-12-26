@@ -1,6 +1,7 @@
 package player
 
 import (
+	"math"
 	"sync"
 )
 
@@ -67,18 +68,29 @@ func (m *hungerManager) resetExhaustion() {
 }
 
 // exhaust exhausts the player by the amount of points passed. If the total exhaustion level exceeds 4, a
-// saturation point, or food point, if saturation is 0, will be subtracted.
+// saturation point, or food point, if saturation is 0, will be subtracted. Points that are not finite are ignored.
 func (m *hungerManager) exhaust(points float64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	m.exhaustionLevel += points
-	for m.exhaustionLevel >= 4 {
-		// Maximum exhaustion value is 4, so keep removing one saturation point until the exhaustion level
-		// is below 4.
-		m.exhaustionLevel -= 4
-		m.desaturate()
+	if math.IsNaN(points) || math.IsInf(points, 0) {
+		return
 	}
+	level := min(max(finite(m.exhaustionLevel)+points, 0), math.MaxFloat64)
+	m.exhaustionLevel = math.Mod(level, 4)
+
+	// Every 4 points of exhaustion remove a point of saturation, or a point of food once there is no saturation left.
+	removed, saturation := math.Floor(level/4), max(finite(m.saturationLevel), 0)
+	m.saturationLevel = max(saturation-removed, 0)
+	m.foodLevel -= int(min(max(removed-math.Ceil(saturation), 0), float64(m.foodLevel)))
+}
+
+// finite returns v, or 0 if v is NaN or infinite.
+func finite(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0
+	}
+	return v
 }
 
 // saturate saturates the player's food and saturation by the amount of points passed. Note that the total
@@ -89,17 +101,6 @@ func (m *hungerManager) saturate(food int, saturation float64) {
 
 	m.foodLevel = max(min(m.foodLevel+food, 20), 0)
 	m.saturationLevel = max(min(m.saturationLevel+saturation, float64(m.foodLevel)), 0)
-}
-
-// desaturate removes one saturation point from the player. If the saturation level of the player is already
-// 0, a point will be subtracted from the food level instead. If that level, too, is already 0, nothing will
-// happen.
-func (m *hungerManager) desaturate() {
-	if m.saturationLevel <= 0 && m.foodLevel != 0 {
-		m.foodLevel--
-	} else if m.saturationLevel > 0 {
-		m.saturationLevel = max(m.saturationLevel-1, 0)
-	}
 }
 
 // canQuicklyRegenerate checks if the player can quickly regenerate. The function returns true if Food() returns 20

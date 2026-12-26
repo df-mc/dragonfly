@@ -1,7 +1,6 @@
 package block
 
 import (
-	"fmt"
 	"github.com/df-mc/dragonfly/server/block/cube"
 	"github.com/df-mc/dragonfly/server/block/model"
 	"github.com/df-mc/dragonfly/server/internal/nbtconv"
@@ -183,19 +182,15 @@ func (p DecoratedPot) DecodeNBT(data map[string]any) any {
 	p.Item = item.MapNBT(data, "item")
 	p.Decorations = [4]PotDecoration{}
 	if sherds := nbtconv.Slice(data, "sherds"); sherds != nil {
-		for i, name := range sherds {
+		for i, sherd := range sherds {
 			if i >= len(p.Decorations) {
 				break
 			}
-			it, ok := world.ItemByName(name.(string), 0)
-			if !ok {
-				panic(fmt.Errorf("unknown item %s", name))
+			// Sherds that are not valid decorations are left as nil, which is equivalent to a brick.
+			name, _ := sherd.(string)
+			if it, ok := world.ItemByName(name, 0); ok {
+				p.Decorations[i], _ = it.(PotDecoration)
 			}
-			decoration, ok := it.(PotDecoration)
-			if !ok {
-				panic(fmt.Errorf("item %s is not a pot decoration", name))
-			}
-			p.Decorations[i] = decoration
 		}
 	}
 	return p
