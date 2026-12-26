@@ -3,6 +3,7 @@ package chunk
 import (
 	"fmt"
 	"hash/fnv"
+	"slices"
 	"testing"
 
 	"github.com/df-mc/dragonfly/server/block/cube"
@@ -24,30 +25,60 @@ func (lightTestRegistry) LightBlock(rid uint32) uint8 {
 func TestLightLevels(t *testing.T) {
 	for _, test := range []struct {
 		r            cube.Range
-		width        int
 		fill, spread uint64 // Digests of the light levels after either stage.
 	}{
-		{r: cube.Range{-64, 319}, width: 3, fill: 0x43b1ae50089e8d6, spread: 0x4a630a47277f5de3},
-		{r: cube.Range{0, 127}, width: 3, fill: 0x1b97c5bbd7b480b8, spread: 0xe131b2f51f0d545a},
-		{r: cube.Range{-512, -385}, width: 5, fill: 0xec6ee921253af4e5, spread: 0x53e0869957510e9f},
+		{r: cube.Range{-64, 319}, fill: 0x401c99d277f05f43, spread: 0x8fc2329c65caeb93},
+		{r: cube.Range{0, 127}, fill: 0x55caf3f27a4a126e, spread: 0x2c7cfeb8e0ad1ae4},
+		{r: cube.Range{-512, -385}, fill: 0x60acec469962e48b, spread: 0xdaee0de8c949d5d0},
 	} {
-		t.Run(fmt.Sprint(test.r, test.width), func(t *testing.T) {
+		t.Run(fmt.Sprint(test.r), func(t *testing.T) {
 			t.Parallel()
-			const base = -2
-			area := make([]*Chunk, test.width*test.width)
-			for i := range area {
-				x, z := base+i%test.width, base+i/test.width
-				area[i] = lightTestChunk(x, z, test.r)
-				LightArea(area[i:i+1], x, z).Fill()
+			const base, width = -2, 4
+			chunks := make([]*Chunk, width*width)
+			for i := range chunks {
+				x, z := base+i%width, base+i/width
+				chunks[i] = lightTestChunk(x, z, test.r)
+				LightArea(chunks[i:i+1], x, z).Fill()
 			}
-			if got := lightDigest(area); got != test.fill {
+			if got := lightDigest(chunks); got != test.fill {
 				t.Errorf("light after Fill has digest %#x, want %#x", got, test.fill)
 			}
-			LightArea(area, base, base).Spread()
-			if got := lightDigest(area); got != test.spread {
+			// Spread the light of overlapping areas, like a World does when chunks are loaded one by one.
+			for z := range width - 2 {
+				for x := range width - 2 {
+					i := z*width + x
+					area := slices.Concat(chunks[i:i+3], chunks[i+width:i+width+3], chunks[i+2*width:i+2*width+3])
+					LightArea(area, base+x, base+z).Spread()
+					want := lightDigest(area)
+					LightArea(area, base+x, base+z).Spread()
+					if lightDigest(area) != want {
+						t.Errorf("light changed after repeating Spread at %v, %v", x, z)
+					}
+				}
+			}
+			if got := lightDigest(chunks); got != test.spread {
 				t.Errorf("light after Spread has digest %#x, want %#x", got, test.spread)
 			}
 		})
+	}
+}
+
+// TestLightAreaWide verifies that light spreads between chunks at the far end of a very wide area.
+func TestLightAreaWide(t *testing.T) {
+	const width = 33
+	var (
+		r                = cube.Range{-64, 319}
+		empty, dark, lit = New(lightTestRegistry{}, r), New(lightTestRegistry{}, r), New(lightTestRegistry{}, r)
+	)
+	lit.SetBlock(0, 300, 8, 0, 4)
+	for _, c := range []*Chunk{empty, dark, lit} {
+		LightArea([]*Chunk{c}, 0, 0).Fill()
+	}
+	area := slices.Repeat([]*Chunk{empty}, width*width)
+	area[len(area)-2], area[len(area)-1] = dark, lit
+	LightArea(area, 0, 0).Spread()
+	if got := dark.BlockLight(11, 300, 8); got != 2 {
+		t.Errorf("block light 5 blocks away from a source of level 7 is %v, want 2", got)
 	}
 }
 
@@ -56,7 +87,7 @@ func lightTestChunk(chunkX, chunkZ int, r cube.Range) *Chunk {
 	c := New(lightTestRegistry{}, r)
 	for x := chunkX << 4; x < (chunkX+1)<<4; x++ {
 		for z := chunkZ << 4; z < (chunkZ+1)<<4; z++ {
-			surface := r.Max() - 16 - int(lightTestHash(x>>2, 0, z>>2)%24)
+			surface := r.Max() - int(lightTestHash(x>>2, 0, z>>2)%24)
 			for y := r.Min(); y <= surface; y++ {
 				block := uint32(1)
 				if lightTestHash((x+1)>>2, y>>2, (z+1)>>2)%5 < 2 {

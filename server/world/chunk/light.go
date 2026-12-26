@@ -52,10 +52,12 @@ func (a *lightArea) insertSkyLightNodes(queue *lightQueue) {
 func (a *lightArea) insertLightSpreadingNodes(queue *lightQueue, lt light) {
 	a.iterEdges(lt, func(pa, pb cube.Pos) {
 		la, lb := a.light(pa, lt), a.light(pb, lt)
+		if la < lb {
+			// Light can only spread from the brighter side to the darker side.
+			pb, la, lb = pa, lb, la
+		}
 		if filter := a.highest(pb, a.br.FilteringBlock) + 1; la > filter && la-filter > lb {
 			a.raise(queue, pb, la-filter, lt)
-		} else if filter = a.highest(pa, a.br.FilteringBlock) + 1; lb > filter && lb-filter > la {
-			a.raise(queue, pa, lb-filter, lt)
 		}
 	})
 }
@@ -107,20 +109,23 @@ func (a *lightArea) propagateNeighbour(queue *lightQueue, lt light, level uint8,
 	}
 }
 
-// lightNode is a light level to spread from a position. From the lowest bit up, it holds the level (4 bits), the light
-// type (1 bit) and the X, Z and Y offset in the lightArea. X and Z take lightArea.shift bits each, Y takes the rest.
-type lightNode uint32
+// lightNode is a light level to spread from a position. From the lowest bit up, it holds the level (4 bits), a flag set
+// for sky light (1 bit) and the X (20 bits), Z (20 bits) and Y (19 bits) offsets in the lightArea.
+type lightNode uint64
 
 const (
-	lightNodeSky       = 1 << 4
-	lightNodePosOffset = 5
-	lightNodePosBits   = 32 - lightNodePosOffset
+	lightNodeSky    = 1 << 4
+	lightNodeXShift = 5
+	lightNodeZShift = 25
+	lightNodeYShift = 45
+	lightNodeXZMask = 1<<20 - 1
 )
 
 // node creates a new lightNode using the position, level and light type passed.
 func (a *lightArea) node(pos cube.Pos, level uint8, lt light) lightNode {
-	x, y, z := uint32(pos[0]-a.baseX), uint32(pos[1]-a.r[0]), uint32(pos[2]-a.baseZ)
-	n := lightNode(((y<<a.shift|z)<<a.shift|x)<<lightNodePosOffset | uint32(level))
+	x, y, z := lightNode(pos[0]-a.baseX), lightNode(pos[1]-a.r[0]), lightNode(pos[2]-a.baseZ)
+	// Mask the level, so that a BlockRegistry returning one above 15 cannot change the light type.
+	n := y<<lightNodeYShift | z<<lightNodeZShift | x<<lightNodeXShift | lightNode(level&0xf)
 	if lt == SkyLight {
 		n |= lightNodeSky
 	}
@@ -133,6 +138,7 @@ func (a *lightArea) unpack(n lightNode) (pos cube.Pos, level uint8, lt light) {
 	if n&lightNodeSky != 0 {
 		lt = SkyLight
 	}
-	v, mask := int(n>>lightNodePosOffset), 1<<a.shift-1
-	return cube.Pos{v&mask + a.baseX, v>>(2*a.shift) + a.r[0], v>>a.shift&mask + a.baseZ}, uint8(n & 0xf), lt
+	// Shift before converting to int, which may only be 32 bits wide.
+	x, y, z := int(n>>lightNodeXShift&lightNodeXZMask), int(n>>lightNodeYShift), int(n>>lightNodeZShift&lightNodeXZMask)
+	return cube.Pos{x + a.baseX, y + a.r[0], z + a.baseZ}, uint8(n & 0xf), lt
 }

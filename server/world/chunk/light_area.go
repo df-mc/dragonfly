@@ -17,7 +17,6 @@ type lightArea struct {
 	c            []*Chunk
 	w            int
 	r            cube.Range
-	shift        uint // Number of bits an X or Z offset takes in a lightNode.
 }
 
 // lightQueue is a FIFO ring buffer used during light propagation.
@@ -33,7 +32,7 @@ const (
 	initialLightQueueCapacity = 1024
 	// maxPooledLightQueueCapacity is the size above which a lightQueue is dropped rather than pooled, so that a single
 	// unusually large run does not retain its memory.
-	maxPooledLightQueueCapacity = 1 << 16
+	maxPooledLightQueueCapacity = 1 << 15
 )
 
 // lightQueuePool holds empty lightQueues.
@@ -82,16 +81,11 @@ func (q *lightQueue) grow() {
 }
 
 // LightArea creates a lightArea with the lower corner of the lightArea at baseX and baseZ. The length of the Chunk
-// slice must be a square of a number, so 1, 4, 9 etc. LightArea panics if positions in the area do not fit in a
-// lightNode. With the height of the Overworld, an area of up to 32*32 chunks fits.
+// slice must be a square of a number, so 1, 4, 9 etc.
 func LightArea(c []*Chunk, baseX, baseZ int) *lightArea {
 	w := int(math.Sqrt(float64(len(c))))
 	if len(c) != w*w {
 		panic("area must have a square chunk area")
-	}
-	r, shift := c[0].r, uint(bits.Len(uint(w<<4-1)))
-	if bits.Len(uint(r.Height()|0xf))+int(2*shift) > lightNodePosBits {
-		panic("area is too large for light calculation")
 	}
 	return &lightArea{
 		br:    c[0].br,
@@ -99,8 +93,7 @@ func LightArea(c []*Chunk, baseX, baseZ int) *lightArea {
 		w:     w,
 		baseX: baseX << 4,
 		baseZ: baseZ << 4,
-		r:     r,
-		shift: shift,
+		r:     c[0].r,
 	}
 }
 
@@ -132,6 +125,7 @@ func (a *lightArea) propagateAll(queue *lightQueue) {
 		a.propagate(queue)
 	}
 	if len(queue.nodes) <= maxPooledLightQueueCapacity {
+		queue.head, queue.tail = 0, 0
 		lightQueuePool.Put(queue)
 	}
 }
@@ -193,6 +187,7 @@ func (a *lightArea) iterEdge(lt light, pa, pb, direction cube.Pos, f func(a, b c
 		return
 	}
 	for range 16 {
+		// f may cause la or lb to be copied on write, but it only changes the column that was already read.
 		for diff := unsettled(lightColumn(la, pa), lightColumn(lb, pb)); diff != 0; diff &= diff - 1 {
 			up := cube.Pos{0, bits.TrailingZeros64(diff) >> 2}
 			f(pa.Add(up), pb.Add(up))
