@@ -1295,31 +1295,42 @@ func (w *World) allViewers() ([]Viewer, []*Loader) {
 	return viewers, loaders
 }
 
-// addWorldViewer adds a viewer to the world. Should only be used while the
-// viewer isn't viewing any chunks.
-func (w *World) addWorldViewer(l *Loader) {
+// addWorldViewer adds a Loader and its viewer to the world. Should only be used
+// while the viewer isn't viewing any chunks.
+func (w *World) addWorldViewer(l *Loader, viewer Viewer) {
 	w.viewerMu.Lock()
-	w.viewers[l] = l.viewer
-	w.viewerMu.Unlock()
+	defer w.viewerMu.Unlock()
+	w.viewers[l] = viewer
+}
 
-	l.viewer.ViewTime(w.Time())
-	l.viewer.ViewTimeCycle(w.TimeCycle())
+// removeWorldViewer removes a Loader and its viewer from the world.
+func (w *World) removeWorldViewer(l *Loader) {
+	w.viewerMu.Lock()
+	defer w.viewerMu.Unlock()
+	delete(w.viewers, l)
+}
+
+// showWorld shows the time, weather and spawn of the world to a viewer.
+func (w *World) showWorld(viewer Viewer) {
+	viewer.ViewTime(w.Time())
+	viewer.ViewTimeCycle(w.TimeCycle())
 	w.set.Lock()
 	raining, thundering := w.set.Raining, w.set.Raining && w.set.Thundering
 	w.set.Unlock()
-	l.viewer.ViewWeather(raining, thundering)
-	l.viewer.ViewWorldSpawn(w.Spawn())
+	viewer.ViewWeather(raining, thundering)
+	viewer.ViewWorldSpawn(w.Spawn())
 }
 
 // addViewer adds a viewer to the World at a given position. Any events that
 // happen in the chunk at that position, such as block and entity changes, will
-// be sent to the viewer.
-func (w *World) addViewer(tx *Tx, c *Column, loader *Loader) {
-	c.viewers = append(c.viewers, loader.viewer)
+// be sent to the viewer. The viewer is passed separately because closing the
+// Loader clears it, possibly from the owner of another World.
+func (w *World) addViewer(tx *Tx, c *Column, loader *Loader, viewer Viewer) {
+	c.viewers = append(c.viewers, viewer)
 	c.loaders = append(c.loaders, loader)
 
 	for _, entity := range c.Entities {
-		showEntity(entity.mustEntity(tx), loader.viewer)
+		showEntity(entity.mustEntity(tx), viewer)
 	}
 }
 
@@ -1330,8 +1341,9 @@ func (w *World) removeLoader(tx *Tx, loader *Loader) {
 	}
 }
 
-// removeDepartedLoaders removes all Loaders that changed to another World after
-// this World started closing, when their removal could no longer be scheduled.
+// removeDepartedLoaders removes all Loaders that closed or changed to another
+// World after this World started closing, when their removal could no longer be
+// scheduled.
 func (w *World) removeDepartedLoaders(tx *Tx) {
 	for pos, c := range w.chunks {
 		for _, l := range slices.Clone(c.loaders) {
