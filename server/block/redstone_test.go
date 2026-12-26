@@ -38,6 +38,41 @@ func TestRedstoneWirePowersBlockBelowButNotAbove(t *testing.T) {
 	}
 }
 
+// TestRedstoneWireUpdatesFromLiquid places and removes water near a wire that was not updated yet.
+func TestRedstoneWireUpdatesFromLiquid(t *testing.T) {
+	tests := []struct {
+		name  string
+		pos   cube.Pos
+		water world.Liquid
+		want  int
+	}{
+		{name: "place near", pos: cube.Pos{14, 64, 8}, water: Water{Still: true, Depth: 8}, want: 15},
+		{name: "remove near", pos: cube.Pos{14, 64, 8}, want: 15},
+		{name: "place far", pos: cube.Pos{4, 64, 8}, water: Water{Still: true, Depth: 8}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			w := world.Config{Synchronous: true}.New()
+			defer w.Close()
+
+			wirePos := cube.Pos{16, 64, 8}
+			var power int
+			runWorld(w, func(tx *world.Tx) {
+				quiet := &world.SetOpts{DisableBlockUpdates: true, DisableRedstoneUpdates: true}
+				tx.SetBlock(wirePos.Side(cube.FaceDown), Stone{}, quiet)
+				tx.SetBlock(wirePos.Side(cube.FaceEast), RedstoneBlock{}, quiet)
+				tx.SetBlock(wirePos, RedstoneWire{}, quiet)
+				tx.SetLiquid(test.pos, test.water)
+			})
+			w.AdvanceTick()
+			runWorld(w, func(tx *world.Tx) { power = tx.Block(wirePos).(RedstoneWire).Power })
+			if power != test.want {
+				t.Fatalf("wire power = %d, want %d", power, test.want)
+			}
+		})
+	}
+}
+
 func TestRedstoneWireVerticalTravel(t *testing.T) {
 	tests := []struct {
 		name         string

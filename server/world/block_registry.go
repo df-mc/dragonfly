@@ -71,12 +71,13 @@ const (
 	blockFlagRandomTick
 	blockFlagLiquid
 	blockFlagLiquidDisplacing
+	blockFlagRedstone
 )
 
 // blockInfo is a packed set of per-runtime-ID properties used in hot paths (lighting, ticking, fluid checks, etc.).
 //
 // Layout (uint16):
-// - bits 0..3: boolean flags (blockFlag*).
+// - bits 0..4: boolean flags (blockFlag*).
 // - bits 8..11: 4-bit light emission level (0-15).
 // - bits 12..15: 4-bit light filtering level (0-15).
 //
@@ -397,6 +398,9 @@ func (br *BasicBlockRegistry) Finalize() {
 		}
 		if _, ok := b.(LiquidDisplacer); ok {
 			info.set(blockFlagLiquidDisplacing)
+		}
+		if isRedstoneRelevant(b) {
+			info.set(blockFlagRedstone)
 		}
 		br.blockInfos[rid] = info
 
