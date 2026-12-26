@@ -19,6 +19,7 @@ import (
 
 	"github.com/df-mc/dragonfly/server/internal/blockinternal"
 	"github.com/df-mc/dragonfly/server/internal/iteminternal"
+	"github.com/df-mc/dragonfly/server/internal/nbtconv"
 	"github.com/df-mc/dragonfly/server/internal/sliceutil"
 	_ "github.com/df-mc/dragonfly/server/item" // Imported for maintaining correct initialisation order.
 	"github.com/df-mc/dragonfly/server/player"
@@ -462,6 +463,18 @@ func (srv *Server) makeItemEntries() {
 	srv.itemEntries = append(srv.itemEntries, srv.customItems...)
 }
 
+// cloneItemEntries returns a deep copy of the item entries passed, so that a
+// minecraft.Protocol may convert them in place.
+func cloneItemEntries(entries []protocol.ItemEntry) []protocol.ItemEntry {
+	entries = slices.Clone(entries)
+	for i := range entries {
+		if len(entries[i].Data) != 0 {
+			entries[i].Data = nbtconv.Clone(entries[i].Data)
+		}
+	}
+	return entries
+}
+
 // makeDimensionData initialises the server's custom dimensions list.
 func (srv *Server) makeDimensionData() {
 	dimensions := world.CustomDimensions()
@@ -517,7 +530,7 @@ func (srv *Server) finaliseConn(ctx context.Context, conn session.Conn, l Listen
 		srv.conf.Log.Debug("spawn failed: already logged in", "raddr", conn.RemoteAddr())
 		return
 	}
-	_ = conn.WritePacket(&packet.ItemRegistry{Items: slices.Clone(srv.customItems)})
+	_ = conn.WritePacket(&packet.ItemRegistry{Items: cloneItemEntries(srv.customItems)})
 	srv.incoming <- srv.createPlayer(id, conn, d, w)
 }
 
@@ -544,7 +557,7 @@ func (srv *Server) defaultGameData() minecraft.GameData {
 		PlayerPermissions: packet.PermissionLevelMember,
 		PlayerPosition:    vec64To32(srv.world.Spawn().Vec3Centre().Add(mgl64.Vec3{0, 1.62})),
 
-		Items:        slices.Clone(srv.itemEntries),
+		Items:        cloneItemEntries(srv.itemEntries),
 		CustomBlocks: srv.customBlocks,
 		GameRules: []protocol.GameRule{
 			{Name: "naturalregeneration", Value: false},

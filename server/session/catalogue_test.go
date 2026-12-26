@@ -10,6 +10,7 @@ import (
 	_ "unsafe" // Imported for compiler directives.
 
 	"github.com/df-mc/dragonfly/server/block"
+	"github.com/df-mc/dragonfly/server/internal/nbtconv"
 	"github.com/df-mc/dragonfly/server/item"
 	"github.com/df-mc/dragonfly/server/item/creative"
 	"github.com/df-mc/dragonfly/server/item/recipe"
@@ -48,6 +49,31 @@ func TestCatalogueShared(t *testing.T) {
 		})
 	}
 	wg.Wait()
+}
+
+// TestCloneNBT checks that a cloned NBT compound is equal to the original without sharing any of its values.
+func TestCloneNBT(t *testing.T) {
+	compound := func() map[string]any {
+		return map[string]any{
+			"empty":     map[string]any{},
+			"compound":  map[string]any{"value": int32(1)},
+			"compounds": []map[string]any{{"value": int32(1)}},
+			"list":      []any{map[string]any{"value": int32(1)}},
+			"bytes":     []byte{1},
+			"strings":   []string{"value"},
+			"ints":      []int32{1},
+			"longs":     []int64{1},
+			"floats":    []float32{1},
+		}
+	}
+	original := compound()
+	clone := nbtconv.Clone(original)
+	if !reflect.DeepEqual(clone, original) {
+		t.Fatalf("clone differs from original: %v, want %v", clone, original)
+	}
+	if corrupt(reflect.ValueOf(clone)); !reflect.DeepEqual(original, compound()) {
+		t.Fatalf("original changed after modifying clone: %v", original)
+	}
 }
 
 // TestCatalogueRegistration checks that content registered after a join is sent on the next join, without changing the

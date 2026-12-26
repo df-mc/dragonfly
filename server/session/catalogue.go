@@ -6,6 +6,7 @@ import (
 	"sync"
 
 	"github.com/df-mc/dragonfly/server/internal/iteminternal"
+	"github.com/df-mc/dragonfly/server/internal/nbtconv"
 	"github.com/df-mc/dragonfly/server/item/recipe"
 	"github.com/df-mc/dragonfly/server/world"
 	"github.com/sandertv/gophertunnel/minecraft/protocol"
@@ -58,10 +59,10 @@ func newCatalogueData(br world.BlockRegistry) *catalogueData {
 func cloneCreativeContent(pk *packet.CreativeContent) *packet.CreativeContent {
 	groups, items := slices.Clone(pk.Groups), slices.Clone(pk.Items)
 	for i := range groups {
-		groups[i].Icon.NBTData = cloneNBT(groups[i].Icon.NBTData)
+		groups[i].Icon.NBTData = nbtconv.Clone(groups[i].Icon.NBTData)
 	}
 	for i := range items {
-		items[i].Item.NBTData = cloneNBT(items[i].Item.NBTData)
+		items[i].Item.NBTData = nbtconv.Clone(items[i].Item.NBTData)
 	}
 	return &packet.CreativeContent{Groups: groups, Items: items}
 }
@@ -88,7 +89,7 @@ func cloneCraftingData(pk *packet.CraftingData) *packet.CraftingData {
 	for i := range c.SmithingTransformRecipes {
 		r := &c.SmithingTransformRecipes[i]
 		r.Base, r.Addition, r.Template = cloneIngredient(r.Base), cloneIngredient(r.Addition), cloneIngredient(r.Template)
-		r.Result.NBTData = cloneNBT(r.Result.NBTData)
+		r.Result.NBTData = nbtconv.Clone(r.Result.NBTData)
 	}
 	c.SmithingTrimRecipes = slices.Clone(pk.SmithingTrimRecipes)
 	for i := range c.SmithingTrimRecipes {
@@ -105,7 +106,7 @@ func cloneCraftingData(pk *packet.CraftingData) *packet.CraftingData {
 func cloneStacks(stacks []protocol.ItemStack) []protocol.ItemStack {
 	stacks = slices.Clone(stacks)
 	for i := range stacks {
-		stacks[i].NBTData = cloneNBT(stacks[i].NBTData)
+		stacks[i].NBTData = nbtconv.Clone(stacks[i].NBTData)
 	}
 	return stacks
 }
@@ -130,37 +131,4 @@ func cloneIngredient(i protocol.ItemDescriptorCount) protocol.ItemDescriptorCoun
 		i.Descriptor = &c
 	}
 	return i
-}
-
-// cloneNBT returns a deep copy of the NBT compound passed, or nil if it is empty.
-func cloneNBT(m map[string]any) map[string]any {
-	if len(m) == 0 {
-		return nil
-	}
-	c := make(map[string]any, len(m))
-	for k, v := range m {
-		c[k] = cloneNBTValue(v)
-	}
-	return c
-}
-
-// cloneNBTValue returns a deep copy of an NBT compound or list. Any other value is returned as is.
-func cloneNBTValue(v any) any {
-	switch v := v.(type) {
-	case map[string]any:
-		return cloneNBT(v)
-	case []map[string]any:
-		v = slices.Clone(v)
-		for i := range v {
-			v[i] = cloneNBT(v[i])
-		}
-		return v
-	case []any:
-		v = slices.Clone(v)
-		for i := range v {
-			v[i] = cloneNBTValue(v[i])
-		}
-		return v
-	}
-	return v
 }

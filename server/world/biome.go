@@ -26,7 +26,8 @@ type Biome interface {
 	EncodeBiome() int
 }
 
-// biomesMu guards biomes, biomeByName and maxVanillaBiomeID.
+// biomesMu guards biomes, biomeByName, biomeRevision and maxVanillaBiomeID. It must not be held while calling methods of
+// a Biome, as those may look up other biomes.
 var biomesMu sync.RWMutex
 
 // biomes holds a map of id => Biome to be used for looking up the biome by an ID. It is registered
@@ -46,6 +47,7 @@ func RegisterBiome(b Biome) {
 	}
 	biomes[id] = b
 	biomeByName[name] = b
+	biomeRevision++
 	biomeDefinitions.Store(nil)
 }
 
