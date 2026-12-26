@@ -107,6 +107,10 @@ func (cfg Config) Apply(data *world.EntityData) {
 			}
 			return tx.World().Spawn().Vec3Middle()
 		},
+		Orphaned: func(h *world.EntityHandle) {
+			p := &Player{handle: h, data: data, playerData: pdata}
+			p.closeOrphaned("portal travel failed")
+		},
 		Player: true,
 		// Only players create a portal at the destination when no linked portal exists.
 		CreatePortal: true,

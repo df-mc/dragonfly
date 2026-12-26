@@ -35,9 +35,14 @@ import (
 type Session struct {
 	conf                           Config
 	once, connOnce, listRemoveOnce sync.Once
-	listed, spawned                atomic.Bool
 
-	ent      *world.EntityHandle
+	ent *world.EntityHandle
+	// c is the Controllable passed to Spawn. It is only used to close the
+	// Session once no World can open the Controllable any more.
+	c Controllable
+	// world is the World that the Controllable was last opened in.
+	world atomic.Pointer[world.World]
+
 	conn     Conn
 	handlers map[uint32]packetHandler
 	packets  chan packet.Packet
@@ -105,6 +110,8 @@ type Session struct {
 	inputLocksMu sync.RWMutex
 	inputLocks   uint32
 
+	// closeMu orders the end of Spawn against the closing of closeBackground.
+	closeMu         sync.Mutex
 	closeBackground chan struct{}
 
 	br world.BlockRegistry
@@ -266,7 +273,6 @@ func (s *Session) SetHandle(handle *world.EntityHandle, skin skin.Skin) {
 
 	s.joinSkin = skin
 	s.list().add(s)
-	s.listed.Store(true)
 }
 
 // Chat returns the chat that the Session is subscribed to and writes messages to.
@@ -285,11 +291,18 @@ func (s *Session) list() *List {
 	return s.conf.List
 }
 
-// Spawn makes the Controllable passed spawn in the world.World.
-// The function passed will be called when the session stops running.
+// Spawn makes the Controllable passed spawn in the world.World. If the
+// connection closes before Spawn returns, the Controllable is closed instead.
 func (s *Session) Spawn(c Controllable, tx *world.Tx) {
+	s.c = c
+	if s.connectionClosed() {
+		go s.stop()
+		return
+	}
+
+	var spawned bool
 	defer func() {
-		if s.spawned.Load() {
+		if spawned {
 			return
 		}
 		if s.chunkLoader != nil {
@@ -328,7 +341,13 @@ func (s *Session) Spawn(c Controllable, tx *world.Tx) {
 		s.Chat().Writet(s.conf.JoinMessage, s.conn.IdentityData().DisplayName)
 	}
 
-	s.spawned.Store(true)
+	s.closeMu.Lock()
+	defer s.closeMu.Unlock()
+	if s.connectionClosed() {
+		go s.stop()
+		return
+	}
+	spawned = true
 	go s.background()
 	go s.handlePackets()
 }
@@ -347,6 +366,8 @@ func (s *Session) Close(tx *world.Tx, c Controllable) {
 // close closes the session, which in turn closes the controllable and the connection that the session
 // manages.
 func (s *Session) close(tx *world.Tx, c Controllable) {
+	defer s.CloseConnection()
+
 	if tx != nil {
 		c.MoveItemsToInventory()
 		s.closeCurrentContainer(tx, false)
@@ -362,7 +383,8 @@ func (s *Session) close(tx *world.Tx, c Controllable) {
 	_ = s.offHand.Close()
 	_ = s.armour.Close()
 
-	if tx != nil {
+	// The chunk loader is nil if the Controllable is closed before Spawn.
+	if tx != nil && s.chunkLoader != nil {
 		s.chunkLoader.Close(tx)
 	}
 
@@ -396,15 +418,29 @@ func (s *Session) removeFromList(c Controllable) {
 }
 
 // CloseConnection closes the underlying connection of the session so that the session ends up being closed
-// eventually. If the session never spawned, it is also removed from its session list immediately.
+// eventually. The connection is closed in the background, because it may wait for the client to acknowledge
+// its last packets. If the entity of the session was already closed, the session is removed from its list.
 func (s *Session) CloseConnection() {
 	s.connOnce.Do(func() {
-		_ = s.conn.Close()
+		s.closeMu.Lock()
 		close(s.closeBackground)
-		if !s.spawned.Load() && s.listed.Load() {
+		s.closeMu.Unlock()
+
+		go func() { _ = s.conn.Close() }()
+		if s.ent != nil && s.ent.Closed() {
 			s.removeFromList(nil)
 		}
 	})
+}
+
+// connectionClosed reports whether CloseConnection was called.
+func (s *Session) connectionClosed() bool {
+	select {
+	case <-s.closeBackground:
+		return true
+	default:
+		return false
+	}
 }
 
 // Addr returns the net.Addr of the client.
@@ -441,25 +477,7 @@ func (s *Session) ClientData() login.ClientData {
 // handlePackets continuously handles incoming packets from the connection. It processes them accordingly.
 // Once the connection is closed, handlePackets will return.
 func (s *Session) handlePackets() {
-	defer func() {
-		// First close the Controllable. This might lead to a world change
-		// (player might be dead while disconnecting, in which case it will
-		// respawn first).
-		if err := s.withControllable(context.Background(), func(_ *world.Tx, c Controllable) error {
-			_ = c.Close()
-			return nil
-		}); err != nil && !sessionOwnerStopped(err) {
-			s.conf.Log.Debug("close controllable: " + err.Error())
-		}
-		// Because the player might no longer be in the same world after
-		// closing, we create a new transaction
-		if err := s.withControllable(context.Background(), func(tx *world.Tx, c Controllable) error {
-			s.Close(tx, c)
-			return nil
-		}); err != nil && !sessionOwnerStopped(err) {
-			s.conf.Log.Debug("close session: " + err.Error())
-		}
-	}()
+	defer s.stop()
 	for {
 		pk, err := s.conn.ReadPacket()
 		if err != nil {
@@ -476,6 +494,60 @@ func (s *Session) handlePackets() {
 			return
 		}
 	}
+}
+
+// stop closes the Controllable, the Session and its connection. It blocks on
+// world owners, so it must not be called from one.
+func (s *Session) stop() {
+	defer s.CloseConnection()
+
+	err := s.closeControllable()
+	for errors.Is(err, world.ErrWorldClosed) {
+		// A closing World still closes, and so saves, the Controllables in it
+		// unless it is read-only. Let it finish before giving up on that.
+		closed := s.awaitWorldClose()
+		if err = s.closeControllable(); closed {
+			break
+		}
+	}
+	if sessionOwnerStopped(err) {
+		s.Close(nil, s.c)
+	} else if err != nil {
+		s.conf.Log.Debug("close session: " + err.Error())
+	}
+}
+
+// closeControllable closes the Controllable and then the Session on the world
+// owner of the Controllable.
+func (s *Session) closeControllable() error {
+	// First close the Controllable. This might lead to a world change
+	// (player might be dead while disconnecting, in which case it will
+	// respawn first).
+	if err := s.withControllable(context.Background(), func(_ *world.Tx, c Controllable) error {
+		_ = c.Close()
+		return nil
+	}); err != nil && !sessionOwnerStopped(err) {
+		s.conf.Log.Debug("close controllable: " + err.Error())
+	}
+	// Because the player might no longer be in the same world after
+	// closing, we create a new transaction
+	return s.withControllable(context.Background(), func(tx *world.Tx, c Controllable) error {
+		s.Close(tx, c)
+		return nil
+	})
+}
+
+// awaitWorldClose waits for the World of the Controllable to finish closing.
+// It returns false if that World is open, which is only possible while the
+// Controllable is being added to another World that is closing.
+func (s *Session) awaitWorldClose() bool {
+	w := s.world.Load()
+	if !errors.Is(w.Do(func(*world.Tx) {}).Err(), world.ErrWorldClosed) {
+		time.Sleep(time.Second / 20)
+		return false
+	}
+	_ = w.Close()
+	return true
 }
 
 // background performs background tasks of the Session. This includes chunk sending and automatic command updating.

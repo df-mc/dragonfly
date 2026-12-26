@@ -656,6 +656,7 @@ func (s *Session) EnableInstantRespawn(enable bool) {
 // HandleInventories starts handling the inventories of the Controllable entity of the session. It sends packets when
 // slots in the inventory are changed.
 func (s *Session) HandleInventories(tx *world.Tx, c Controllable, inv, offHand, enderChest, ui *inventory.Inventory, armour *inventory.Armour, heldSlot *uint32) {
+	s.world.Store(tx.World())
 	s.inv = inv
 	s.inv.SlotFunc(s.broadcastInvFunc(tx, c))
 	s.offHand = offHand
