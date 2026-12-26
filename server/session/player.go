@@ -72,36 +72,50 @@ func (s *Session) closeCurrentContainer(tx *world.Tx, clientRequested bool) {
 	if !s.closeWindow(clientRequested) {
 		return
 	}
-	pos := *s.openedPos.Load()
-	if w != tx.World() {
+	pos, enderChest := *s.openedPos.Load(), s.openedEnderChest
+	switch w {
+	case nil:
+		// The container was not backed by a block, so there is nothing to stop viewing.
+	case tx.World():
+		s.stopViewingContainer(tx, pos, enderChest)
+	default:
 		// The player already left the world of the container, so it can no longer be accessed through tx.
-		w.Do(func(tx *world.Tx) { s.stopViewingContainer(tx, pos) })
-		return
+		w.Do(func(tx *world.Tx) { s.stopViewingContainer(tx, pos, enderChest) })
 	}
-	s.stopViewingContainer(tx, pos)
 }
 
-// stopViewingContainer removes the session as viewer of the container at the position passed, if there is any.
-func (s *Session) stopViewingContainer(tx *world.Tx, pos cube.Pos) {
-	b := tx.Block(pos)
-	if container, ok := b.(block.Container); ok {
-		container.RemoveViewer(s, tx, pos)
-	} else if enderChest, ok := b.(block.EnderChest); ok {
-		enderChest.RemoveViewer(tx, pos)
+// stopViewingContainer removes the session as viewer of the container at the position passed, if there is any. Ender
+// chests only count their viewers, so one that replaced the ender chest passed is left alone.
+func (s *Session) stopViewingContainer(tx *world.Tx, pos cube.Pos, enderChest block.EnderChest) {
+	switch b := tx.Block(pos).(type) {
+	case block.Container:
+		b.RemoveViewer(s, tx, pos)
+	case block.EnderChest:
+		if b == enderChest {
+			b.RemoveViewer(tx, pos)
+		}
 	}
 }
 
 // CloseInvalidContainer closes the container currently open if it no longer exists or if c is unable to reach it.
+// Containers that are not backed by a block stay open.
 func (s *Session) CloseInvalidContainer(tx *world.Tx, c Controllable) {
-	if !s.containerOpened.Load() || canReach(c, s.openedPos.Load().Vec3Centre()) && s.containerPresent(tx) {
+	if !s.containerOpened.Load() || s.openedWorld.Load() == nil {
 		return
 	}
-	s.closeCurrentContainer(tx, false)
+	if !canReach(c, s.openedPos.Load().Vec3Centre()) || !s.containerPresent(tx) {
+		s.closeCurrentContainer(tx, false)
+	}
 }
 
 // containerPresent checks if a container is open and if it still exists in the world of the transaction passed.
 func (s *Session) containerPresent(tx *world.Tx) bool {
-	if !s.containerOpened.Load() || s.openedWorld.Load() != tx.World() {
+	if !s.containerOpened.Load() {
+		return false
+	}
+	if w := s.openedWorld.Load(); w == nil {
+		return true
+	} else if w != tx.World() {
 		return false
 	}
 	pos, inv := *s.openedPos.Load(), s.openedWindow.Load()
@@ -110,7 +124,7 @@ func (s *Session) containerPresent(tx *world.Tx) bool {
 		// Replacing a container or (un)pairing a chest results in a different inventory.
 		return b.Inventory(tx, pos) == inv
 	case block.EnderChest:
-		return s.enderChest == inv
+		return b == s.openedEnderChest && s.enderChest == inv
 	default:
 		containerType, ok := blockContainerType(b)
 		return ok && s.openedContainerID.Load() == uint32(containerType)

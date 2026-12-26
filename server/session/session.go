@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/df-mc/dragonfly/server/block"
 	"github.com/df-mc/dragonfly/server/block/cube"
 	"github.com/df-mc/dragonfly/server/cmd"
 	"github.com/df-mc/dragonfly/server/item/inventory"
@@ -77,7 +78,8 @@ type Session struct {
 	openedContainerID              atomic.Uint32
 	openedWindow                   atomic.Pointer[inventory.Inventory]
 	openedPos                      atomic.Pointer[cube.Pos]
-	openedWorld                    atomic.Pointer[world.World]
+	openedWorld                    atomic.Pointer[world.World] // Nil for containers not backed by a block.
+	openedEnderChest               block.EnderChest
 	swingingArm                    atomic.Bool
 	changingSlot                   atomic.Bool
 	changingDimension              atomic.Bool
@@ -540,7 +542,10 @@ func (s *Session) sendChunks(tx *world.Tx, c Controllable) {
 
 // handleWorldSwitch handles the player of the Session switching worlds.
 func (s *Session) handleWorldSwitch(w *world.World, tx *world.Tx, c Controllable) {
-	s.closeCurrentContainer(tx, false)
+	if s.openedWorld.Load() != w {
+		// The player may already have opened a container in its new world.
+		s.closeCurrentContainer(tx, false)
+	}
 
 	if s.conn.ClientCacheEnabled() {
 		s.blobMu.Lock()
@@ -629,7 +634,7 @@ func (s *Session) registerHandlers() {
 		packet.IDFilterText:                nil,
 		packet.IDInteract:                  &InteractHandler{},
 		packet.IDInventoryTransaction:      &InventoryTransactionHandler{},
-		packet.IDItemStackRequest:          &ItemStackRequestHandler{changes: map[inventorySlot]changeInfo{}, responseChanges: map[int32]map[inventorySlot]responseChange{}},
+		packet.IDItemStackRequest:          &ItemStackRequestHandler{changes: map[inventorySlot]changeInfo{}, responseChanges: map[int32]map[inventorySlot]responseChange{}, pendingDrops: map[inventorySlot]struct{}{}},
 		packet.IDLecternUpdate:             &LecternUpdateHandler{},
 		packet.IDMobEquipment:              &MobEquipmentHandler{},
 		packet.IDModalFormResponse:         &ModalFormResponseHandler{forms: make(map[uint32]form.Form)},

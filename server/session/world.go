@@ -1182,27 +1182,28 @@ func (s *Session) OpenBlockContainer(pos cube.Pos, tx *world.Tx) {
 		s.openNormalContainer(container, pos, tx)
 		return
 	}
+	containerType, ok := blockContainerType(b)
+	if !ok {
+		return
+	}
 	// We hit a special kind of window like beacons, which are not actually opened server-side.
 	nextID := s.nextWindowID()
+	s.openedContainerID.Store(uint32(containerType))
 	// The client does not send a ContainerClose packet for lecterns.
-	_, lectern := b.(block.Lectern)
-	if !lectern {
-		s.containerOpened.Store(true)
+	if _, lectern := b.(block.Lectern); !lectern {
 		inv := inventory.New(1, nil)
+		if enderChest, ok := b.(block.EnderChest); ok {
+			enderChest.AddViewer(tx, pos)
+
+			inv, s.openedEnderChest = s.enderChest, enderChest
+			defer s.sendInv(inv, uint32(nextID))
+		}
 		s.openedWindow.Store(inv)
 		s.openedPos.Store(&pos)
 		s.openedWorld.Store(tx.World())
+		s.containerOpened.Store(true)
 	}
 
-	containerType, _ := blockContainerType(b)
-	if enderChest, ok := b.(block.EnderChest); ok {
-		enderChest.AddViewer(tx, pos)
-
-		s.openedWindow.Store(s.enderChest)
-		defer s.sendInv(s.enderChest, uint32(nextID))
-	}
-
-	s.openedContainerID.Store(uint32(containerType))
 	s.writePacket(&packet.ContainerOpen{
 		WindowID:                nextID,
 		ContainerType:           containerType,
@@ -1245,12 +1246,6 @@ func (s *Session) openNormalContainer(b block.Container, pos cube.Pos, tx *world
 	b = tx.Block(pos).(block.Container)
 
 	nextID := s.nextWindowID()
-	s.containerOpened.Store(true)
-	inv := b.Inventory(tx, pos)
-	s.openedWindow.Store(inv)
-	s.openedPos.Store(&pos)
-	s.openedWorld.Store(tx.World())
-
 	var containerType byte
 	switch b.(type) {
 	case block.Furnace:
@@ -1265,14 +1260,19 @@ func (s *Session) openNormalContainer(b block.Container, pos cube.Pos, tx *world
 		containerType = protocol.ContainerTypeHopper
 	}
 
+	inv := b.Inventory(tx, pos)
+	s.openedWindow.Store(inv)
+	s.openedPos.Store(&pos)
+	s.openedWorld.Store(tx.World())
 	s.openedContainerID.Store(uint32(containerType))
+	s.containerOpened.Store(true)
 	s.writePacket(&packet.ContainerOpen{
 		WindowID:                nextID,
 		ContainerType:           containerType,
 		ContainerPosition:       protocol.BlockPos{int32(pos[0]), int32(pos[1]), int32(pos[2])},
 		ContainerEntityUniqueID: -1,
 	})
-	s.sendInv(b.Inventory(tx, pos), uint32(nextID))
+	s.sendInv(inv, uint32(nextID))
 }
 
 // ViewSlotChange ...

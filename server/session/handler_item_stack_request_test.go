@@ -15,6 +15,7 @@ import (
 	"github.com/df-mc/dragonfly/server/entity"
 	"github.com/df-mc/dragonfly/server/item"
 	"github.com/df-mc/dragonfly/server/item/enchantment"
+	"github.com/df-mc/dragonfly/server/item/inventory"
 	"github.com/df-mc/dragonfly/server/item/recipe"
 	"github.com/df-mc/dragonfly/server/player"
 	"github.com/df-mc/dragonfly/server/player/chat"
@@ -102,6 +103,7 @@ func TestItemStackRequestRollback(t *testing.T) {
 		place(10, c.changed(protocol.ContainerHotBar, 0), slot(protocol.ContainerInventory, 9, item.Stack{})),
 		&protocol.DropStackRequestAction{Count: 5, Source: c.changed(protocol.ContainerInventory, 0)},
 		place(1, slot(protocol.ContainerOffhand, 1, totem), slot(protocol.ContainerHotBar, 2, item.Stack{})),
+		place(1, c.changed(protocol.ContainerHotBar, 2), slot(protocol.ContainerHotBar, 3, item.Stack{})),
 		failingAction(),
 	)
 	if ok {
@@ -117,10 +119,9 @@ func TestItemStackRequestRollback(t *testing.T) {
 		expectEntities(t, tx, entity.ItemType, 0)
 	})
 
-	// A rejected request never changed anything, so later requests may not build upon it.
-	source := slot(protocol.ContainerHotBar, 0, stone)
-	source.StackNetworkID = id
-	if _, ok := c.request(t, place(1, source, slot(protocol.ContainerHotBar, 1, item.Stack{}))); ok {
+	// A rejected request never changed anything, so later requests may not build upon it. The request left slot 2 empty
+	// like it is now, so only the request ID gives this away.
+	if _, ok := c.request(t, place(1, slot(protocol.ContainerHotBar, 0, stone), changedBy(id, protocol.ContainerHotBar, 2))); ok {
 		t.Error("request that depends on a rejected request was accepted")
 	}
 }
@@ -163,22 +164,71 @@ func TestItemStackRequestCraftAndDrop(t *testing.T) {
 	if _, ok := c.request(t, craft()...); ok {
 		t.Error("craft without ingredients was accepted")
 	}
+
+	// 20 logs result in two stacks of planks. The second may not take the place of the first while that is dropped.
+	logs = item.NewStack(block.Log{Wood: block.OakWood()}, 20)
+	c.do(func(_ *world.Tx, p *player.Player) { p.SetHeldItems(logs, item.Stack{}) })
+	if _, ok := c.request(t, place(20, slot(protocol.ContainerHotBar, 0, logs), slot(protocol.ContainerCraftingInput, craftingInputSlot, item.Stack{}))); !ok {
+		t.Fatal("placing logs in the crafting grid was rejected")
+	}
+	if _, ok := c.request(t,
+		&protocol.CraftRecipeStackRequestAction{RecipeNetworkID: planksRecipeID, NumberOfCrafts: 20},
+		&protocol.CreateStackRequestAction{ResultsSlot: 0},
+		&protocol.DropStackRequestAction{Count: 64, Source: c.changed(protocol.ContainerCreatedOutput, createdOutputSlot)},
+		&protocol.CreateStackRequestAction{ResultsSlot: 1},
+	); ok {
+		t.Error("replacing a crafting result that is dropped was accepted")
+	}
 }
 
-type cancelDropHandler struct{ player.NopHandler }
+// cancelDropHandler cancels dropping items and records what the player held while doing so.
+type cancelDropHandler struct {
+	player.NopHandler
+	held item.Stack
+}
 
-func (cancelDropHandler) HandleItemDrop(ctx *player.Context, _ item.Stack) { ctx.Cancel() }
+func (h *cancelDropHandler) HandleItemDrop(ctx *player.Context, _ item.Stack) {
+	h.held, _ = ctx.Player().HeldItems()
+	ctx.Cancel()
+}
 
-// TestItemStackRequestCancelledDrop checks that an item stays in its slot if a player.Handler prevents dropping it.
+// TestItemStackRequestCancelledDrop checks that no item is lost if a player.Handler prevents dropping it.
 func TestItemStackRequestCancelledDrop(t *testing.T) {
-	c := newClient(t, newWorld(t, nil))
-	stone := item.NewStack(block.Stone{}, 64)
+	c, h := newClient(t, newWorld(t, nil)), &cancelDropHandler{}
+	stone, dirt := item.NewStack(block.Stone{}, 64), item.NewStack(block.Dirt{}, 64)
 	c.do(func(_ *world.Tx, p *player.Player) {
-		p.Handle(cancelDropHandler{})
-		p.SetHeldItems(stone, item.Stack{})
+		p.Handle(h)
+		_ = p.Inventory().SetItem(1, dirt)
 	})
-	if _, ok := c.request(t, &protocol.DropStackRequestAction{Count: 10, Source: slot(protocol.ContainerHotBar, 0, stone)}); !ok {
+	moveID, ok := c.request(t, place(64, slot(protocol.ContainerHotBar, 1, dirt), slot(protocol.ContainerCursor, 0, item.Stack{})))
+	if !ok {
+		t.Fatal("moving an item to the cursor was rejected")
+	}
+	c.do(func(_ *world.Tx, p *player.Player) {
+		for i := range p.Inventory().Size() {
+			_ = p.Inventory().SetItem(i, stone)
+		}
+	})
+
+	dropID, ok := c.request(t, &protocol.DropStackRequestAction{Count: 10, Source: slot(protocol.ContainerHotBar, 0, stone)})
+	if !ok {
 		t.Error("request was rejected")
+	}
+	expectStack(t, "main hand during drop", h.held, stone)
+
+	// With a full inventory, there would be nowhere left to return the stone to if the dirt took its place.
+	for name, fill := range map[string]func(from, to protocol.StackRequestSlotInfo) protocol.StackRequestAction{
+		"transfer": func(from, to protocol.StackRequestSlotInfo) protocol.StackRequestAction { return place(64, from, to) },
+		"swap": func(from, to protocol.StackRequestSlotInfo) protocol.StackRequestAction {
+			return &protocol.SwapStackRequestAction{Source: from, Destination: to}
+		},
+	} {
+		if _, ok := c.request(t,
+			&protocol.DropStackRequestAction{Count: 64, Source: changedBy(dropID, protocol.ContainerHotBar, 0)},
+			fill(changedBy(moveID, protocol.ContainerCursor, 0), c.changed(protocol.ContainerHotBar, 0)),
+		); ok {
+			t.Errorf("%v to a slot that an item is dropped from was accepted", name)
+		}
 	}
 	c.do(func(tx *world.Tx, p *player.Player) {
 		mainHand, _ := p.HeldItems()
@@ -187,13 +237,19 @@ func TestItemStackRequestCancelledDrop(t *testing.T) {
 	})
 }
 
+// drainLevelsHandler takes all levels from a player that places an item in the inventory.
+type drainLevelsHandler struct{ inventory.NopHandler }
+
+func (drainLevelsHandler) HandlePlace(ctx *inventory.Context, _ int, _ item.Stack) {
+	ctx.Val().(*player.Player).SetExperienceLevel(0)
+}
+
 // TestItemStackRequestAnvilLevels checks that levels are paid exactly once, and only for accepted requests.
 func TestItemStackRequestAnvilLevels(t *testing.T) {
 	c := newClient(t, newWorld(t, nil))
 	stone := item.NewStack(block.Stone{}, 2)
 	c.do(func(tx *world.Tx, p *player.Player) {
 		tx.SetBlock(containerPos, block.Anvil{}, nil)
-		p.SetExperienceLevel(1)
 		p.SetHeldItems(stone, item.Stack{})
 		p.OpenBlockContainer(containerPos, tx)
 	})
@@ -208,10 +264,14 @@ func TestItemStackRequestAnvilLevels(t *testing.T) {
 	}
 	for _, test := range []struct {
 		name     string
+		handler  inventory.Handler
 		actions  func() []protocol.StackRequestAction
 		accepted bool
 		levels   int
 	}{
+		{name: "levels lost before resolving", handler: drainLevelsHandler{}, actions: func() []protocol.StackRequestAction {
+			return []protocol.StackRequestAction{rename, take(1)}
+		}, levels: 0},
 		{name: "failing", actions: func() []protocol.StackRequestAction {
 			return []protocol.StackRequestAction{rename, take(1), failingAction()}
 		}, levels: 1},
@@ -227,6 +287,10 @@ func TestItemStackRequestAnvilLevels(t *testing.T) {
 		}, accepted: true, levels: 0},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			c.do(func(_ *world.Tx, p *player.Player) {
+				p.SetExperienceLevel(1)
+				p.Inventory().Handle(test.handler)
+			})
 			if _, ok := c.request(t, test.actions()...); ok != test.accepted {
 				t.Errorf("request accepted = %v, want %v", ok, test.accepted)
 			}
@@ -363,28 +427,31 @@ func TestItemStackRequestSwapFurnaceResult(t *testing.T) {
 // client is a player connected through a fake connection, so that requests pass through the same code as those of an
 // actual client.
 type client struct {
-	conn   *conn
-	handle *world.EntityHandle
-	nextID int32
+	t       *testing.T
+	conn    *conn
+	session *session.Session
+	handle  *world.EntityHandle
+	nextID  int32
 }
 
 // newWorld returns a World that is closed when the test ends.
 func newWorld(t *testing.T, destination func(dim world.Dimension) *world.World) *world.World {
-	w := world.Config{Log: slog.New(slog.DiscardHandler), PortalDestination: destination}.New()
+	w := world.Config{Log: slog.New(slog.DiscardHandler), Entities: entity.DefaultRegistry, PortalDestination: destination}.New()
 	t.Cleanup(func() { _ = w.Close() })
 	return w
 }
 
 // newClient spawns a client in a World.
 func newClient(t *testing.T, w *world.World) *client {
-	c := &client{conn: &conn{
+	c := &client{t: t, conn: &conn{
 		id:        uuid.New(),
 		requests:  make(chan packet.Packet),
 		responses: make(chan protocol.ItemStackResponse, 16),
 		closes:    make(chan struct{}, 16),
+		lidCloses: make(chan struct{}, 16),
 		closed:    make(chan struct{}),
 	}, nextID: -1}
-	s := session.Config{
+	c.session = session.Config{
 		Log:            slog.New(slog.DiscardHandler),
 		MaxChunkRadius: 2,
 		Chat:           chat.New(),
@@ -392,10 +459,10 @@ func newClient(t *testing.T, w *world.World) *client {
 		HandleStop:     func(*world.Tx, session.Controllable) {},
 	}.New(c.conn)
 	c.handle = world.EntitySpawnOpts{Position: mgl64.Vec3{0.5, 64, 0.5}, ID: c.conn.id}.New(player.Type, player.Config{
-		Session: s, UUID: c.conn.id, Name: "client", Position: mgl64.Vec3{0.5, 64, 0.5},
+		Session: c.session, UUID: c.conn.id, Name: "client", Position: mgl64.Vec3{0.5, 64, 0.5},
 	})
-	s.SetHandle(c.handle, skin.Skin{})
-	if err := w.Do(func(tx *world.Tx) { s.Spawn(tx.AddEntity(c.handle).(*player.Player), tx) }).Wait(t.Context()); err != nil {
+	c.session.SetHandle(c.handle, skin.Skin{})
+	if err := w.Do(func(tx *world.Tx) { c.session.Spawn(tx.AddEntity(c.handle).(*player.Player), tx) }).Wait(t.Context()); err != nil {
 		t.Fatalf("spawn client: %v", err)
 	}
 	t.Cleanup(func() { c.do(func(_ *world.Tx, p *player.Player) { _ = p.Close() }) })
@@ -404,7 +471,12 @@ func newClient(t *testing.T, w *world.World) *client {
 
 // do runs f with the player of the client and waits for it to finish.
 func (c *client) do(f func(tx *world.Tx, p *player.Player)) {
-	<-player.Do(c.handle, f).Done()
+	c.t.Helper()
+	task := player.Do(c.handle, f)
+	<-task.Done()
+	if err := task.Err(); err != nil {
+		c.t.Fatalf("run with player: %v", err)
+	}
 }
 
 // request sends an item stack request and returns its ID and whether it was accepted.
@@ -427,7 +499,12 @@ func (c *client) request(t *testing.T, actions ...protocol.StackRequestAction) (
 
 // changed returns slot info for a slot that was changed by an earlier action in the next request sent.
 func (c *client) changed(container, index byte) protocol.StackRequestSlotInfo {
-	return protocol.StackRequestSlotInfo{Container: protocol.FullContainerName{ContainerID: container}, Slot: index, StackNetworkID: c.nextID}
+	return changedBy(c.nextID, container, index)
+}
+
+// changedBy returns slot info for a slot that the client expects to be as the request with the ID passed left it.
+func changedBy(id int32, container, index byte) protocol.StackRequestSlotInfo {
+	return protocol.StackRequestSlotInfo{Container: protocol.FullContainerName{ContainerID: container}, Slot: index, StackNetworkID: id}
 }
 
 // slot returns slot info for a slot that the client expects to hold the item passed.
@@ -479,7 +556,8 @@ type conn struct {
 	id        uuid.UUID
 	requests  chan packet.Packet
 	responses chan protocol.ItemStackResponse
-	closes    chan struct{}
+	closes    chan struct{} // Closing of the container opened by the client.
+	lidCloses chan struct{} // Closing of the lid of any chest in view.
 
 	once   sync.Once
 	closed chan struct{}
@@ -508,6 +586,10 @@ func (c *conn) WritePacket(pk packet.Packet) error {
 		c.responses <- pk.Responses[0]
 	case *packet.ContainerClose:
 		c.closes <- struct{}{}
+	case *packet.BlockEvent:
+		if pk.EventData == 0 {
+			c.lidCloses <- struct{}{}
+		}
 	}
 	return nil
 }

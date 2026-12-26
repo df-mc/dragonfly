@@ -10,7 +10,6 @@ import (
 	"github.com/df-mc/dragonfly/server/world"
 	"github.com/sandertv/gophertunnel/minecraft/protocol"
 	"github.com/sandertv/gophertunnel/minecraft/protocol/packet"
-	"math"
 	"time"
 )
 
@@ -26,10 +25,13 @@ type ItemStackRequestHandler struct {
 	// pendingEffects holds changes outside of inventories, such as dropping items. They cannot be reverted, so they only
 	// run once the request is resolved.
 	pendingEffects []func()
+	// pendingDrops holds the slots that pendingEffects drops an item from. Nothing may be moved into these, so that the
+	// item still fits if dropping it is cancelled.
+	pendingDrops map[inventorySlot]struct{}
+	levelsSpent  int // Experience levels to deduct once the request is resolved.
 
 	current       time.Time
 	ignoreDestroy bool
-	levelsSpent   bool // Whether pendingEffects already includes a deduction of experience levels.
 }
 
 // responseChange represents a change in a specific item stack response. It holds the timestamp of the
@@ -69,11 +71,12 @@ func (h *ItemStackRequestHandler) Handle(p packet.Packet, s *Session, tx *world.
 func (h *ItemStackRequestHandler) handleRequest(req protocol.ItemStackRequest, s *Session, tx *world.Tx, c Controllable) (err error) {
 	h.currentRequest = req.RequestID
 	defer func() {
+		if err == nil {
+			err = h.resolve(req.RequestID, s, c)
+		}
 		if err != nil {
 			h.reject(req.RequestID, s)
-			return
 		}
-		h.resolve(req.RequestID, s)
 	}()
 
 	s.CloseInvalidContainer(tx, c)
@@ -171,12 +174,15 @@ func (h *ItemStackRequestHandler) handleTransfer(from, to protocol.StackRequestS
 	if (dest.Count()+int(count) > dest.MaxCount()) && !dest.Empty() {
 		return fmt.Errorf("client tried adding %v to item count %v, but max is %v", count, dest.Count(), dest.MaxCount())
 	}
-	if dest.Empty() {
-		dest = i.Grow(-math.MaxInt32)
-	}
 	remaining, result := i.Grow(-int(count)), dest.Grow(int(count))
+	if dest.Empty() {
+		result = i.Grow(int(count) - i.Count())
+	}
 	if !source.canSet(remaining) || !destination.canSet(result) {
 		return fmt.Errorf("client tried transferring %v to %v, but a slot does not accept its new item", i, dest)
+	}
+	if err := h.verifyNoPendingDrop(destination); err != nil {
+		return err
 	}
 
 	ctx := event.C(inventory.Holder(c))
@@ -205,6 +211,9 @@ func (h *ItemStackRequestHandler) handleSwap(a *protocol.SwapStackRequestAction,
 	dest, _ := h.itemInSlot(a.Destination, s, tx)
 	if !source.canSet(dest) || !destination.canSet(i) {
 		return fmt.Errorf("client tried swapping %v and %v, but a slot does not accept its new item", i, dest)
+	}
+	if err := h.verifyNoPendingDrop(source, destination); err != nil {
+		return err
 	}
 
 	ctx := event.C(inventory.Holder(c))
@@ -287,28 +296,28 @@ func (h *ItemStackRequestHandler) handleDrop(a *protocol.DropStackRequestAction,
 	}
 
 	h.setItem(source, a.Source, remaining)
+	h.pendingDrops[source] = struct{}{}
 	h.onResolve(func() {
-		if n := c.Drop(dropped); n < dropped.Count() {
-			h.returnItem(source, a.Source, dropped.Grow(-n), s)
+		// Handlers expect the item to still be in its slot while it is dropped, which also keeps it there if they cancel.
+		current, _ := source.inv.Item(source.slot)
+		h.setItem(source, a.Source, dropped.Grow(current.Count()))
+
+		n := c.Drop(dropped)
+		if current, _ = source.inv.Item(source.slot); n > 0 && current.Comparable(dropped) {
+			h.setItem(source, a.Source, current.Grow(-n))
 		}
 	})
 	return nil
 }
 
-// returnItem returns an item of which the drop was cancelled to the slot it came from. Anything that no longer fits
-// because a later action filled the slot is added to the main inventory.
-func (h *ItemStackRequestHandler) returnItem(slot inventorySlot, info protocol.StackRequestSlotInfo, it item.Stack, s *Session) {
-	current, _ := slot.inv.Item(slot.slot)
-	if current.Empty() {
-		current = it.Grow(-math.MaxInt32)
+// verifyNoPendingDrop returns an error if an earlier action in the request drops an item from any of the slots passed.
+func (h *ItemStackRequestHandler) verifyNoPendingDrop(slots ...inventorySlot) error {
+	for _, slot := range slots {
+		if _, ok := h.pendingDrops[slot]; ok {
+			return fmt.Errorf("client tried moving an item to slot %v after dropping from it", slot.slot)
+		}
 	}
-	returned, left := current.AddStack(it)
-	h.setItem(slot, info, returned)
-	if left.Empty() {
-		return
-	}
-	_, _ = s.inv.AddItem(left)
-	s.sendInv(s.inv, protocol.WindowIDInventory)
+	return nil
 }
 
 // handleMineBlock handles the action associated with a block being mined by the player. This seems to be a workaround
@@ -341,6 +350,9 @@ func (h *ItemStackRequestHandler) handleCreate(a *protocol.CreateStackRequestAct
 	res := h.pendingResults[slot]
 	if res.Empty() {
 		return fmt.Errorf("tried duplicating created result: %v", slot)
+	}
+	if err := h.verifyNoPendingDrop(inventorySlot{inv: s.ui, slot: craftingResult}); err != nil {
+		return err
 	}
 	h.pendingResults[slot] = item.Stack{}
 
@@ -487,24 +499,26 @@ func (h *ItemStackRequestHandler) onResolve(f func()) {
 }
 
 // spendLevels deducts experience levels from the player once the request is resolved, returning an error if the player
-// does not have enough. Levels may only be spent once per request, as later actions do not see the deduction yet.
+// does not have enough left after what earlier actions spent.
 func (h *ItemStackRequestHandler) spendLevels(levels int, c Controllable) error {
-	if h.levelsSpent {
-		return fmt.Errorf("experience levels were already spent in this request")
-	}
-	if c.ExperienceLevel() < levels {
+	if c.ExperienceLevel() < h.levelsSpent+levels {
 		return fmt.Errorf("not enough experience")
 	}
-	h.levelsSpent = true
-	h.onResolve(func() {
-		c.SetExperienceLevel(c.ExperienceLevel() - levels)
-	})
+	h.levelsSpent += levels
 	return nil
 }
 
-// resolve resolves the request with the ID passed.
-func (h *ItemStackRequestHandler) resolve(id int32, s *Session) {
-	// These may still change slots if dropping an item is cancelled, so they must run before responding.
+// resolve resolves the request with the ID passed. If an error is returned, nothing was done and the request must be
+// rejected.
+func (h *ItemStackRequestHandler) resolve(id int32, s *Session, c Controllable) error {
+	if h.levelsSpent > 0 {
+		// Event handlers called since the levels were spent may have changed the level of the player.
+		if c.ExperienceLevel() < h.levelsSpent && !c.GameMode().CreativeInventory() {
+			return fmt.Errorf("not enough experience")
+		}
+		c.SetExperienceLevel(max(0, c.ExperienceLevel()-h.levelsSpent))
+	}
+	// Dropping an item changes its slot, so these must run before responding.
 	for _, f := range h.pendingEffects {
 		f()
 	}
@@ -535,6 +549,7 @@ func (h *ItemStackRequestHandler) resolve(id int32, s *Session) {
 		ContainerInfo: info,
 	}}})
 	h.reset()
+	return nil
 }
 
 // reject rejects the item stack request sent by the client so that it is reverted client-side.
@@ -556,9 +571,9 @@ func (h *ItemStackRequestHandler) reject(id int32, s *Session) {
 
 // reset clears all state kept for the duration of a single request.
 func (h *ItemStackRequestHandler) reset() {
-	h.changes = map[inventorySlot]changeInfo{}
+	h.changes, h.pendingDrops = map[inventorySlot]changeInfo{}, map[inventorySlot]struct{}{}
 	h.pendingResults, h.pendingEffects = nil, nil
-	h.ignoreDestroy, h.levelsSpent = false, false
+	h.ignoreDestroy, h.levelsSpent = false, 0
 }
 
 // call uses an event.Context, slot and item.Stack to call the event handler function passed. An error is returned if

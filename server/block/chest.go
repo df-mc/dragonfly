@@ -74,19 +74,47 @@ func (c Chest) Inventory(tx *world.Tx, pos cube.Pos) *inventory.Inventory {
 // returned indicating if the chest changed its pairing state.
 func (c Chest) tryPair(tx *world.Tx, pos cube.Pos) (*inventory.Inventory, bool) {
 	if c.paired {
-		if c.pairInv == nil {
+		if c.pairInv == nil || !c.pairPresent(tx, pos) {
 			if ch, pair, ok := c.pair(tx, pos, c.pairPos(pos)); ok {
 				tx.SetBlock(pos, ch, nil)
 				tx.SetBlock(c.pairPos(pos), pair, nil)
 				return ch.pairInv, true
 			}
-			c.paired = false
+			if len(c.viewers) != 0 {
+				c.close(tx, pos)
+			}
+			c = c.single()
 			tx.SetBlock(pos, c, nil)
 			return c.inventory, true
 		}
 		return c.pairInv, false
 	}
 	return c.inventory, false
+}
+
+// pairPresent checks if the chest that this chest shares its inventory with was not removed or replaced. The other
+// chest is not loaded to check this.
+func (c Chest) pairPresent(tx *world.Tx, pos cube.Pos) bool {
+	b, ok := tx.BlockLoaded(c.pairPos(pos))
+	if !ok {
+		return true
+	}
+	pair, ok := b.(Chest)
+	return ok && pair.pairInv == c.pairInv
+}
+
+// single returns the chest as a single chest without viewers, holding only the items in its own half.
+func (c Chest) single() Chest {
+	c.paired, c.pairInv = false, nil
+	c.viewerMu, c.viewers = new(sync.RWMutex), make(map[ContainerViewer]struct{}, 1)
+	c.inventory = c.inventory.Clone(func(slot int, _, after item.Stack) {
+		c.viewerMu.RLock()
+		defer c.viewerMu.RUnlock()
+		for viewer := range c.viewers {
+			viewer.ViewSlotChange(slot, after)
+		}
+	})
+	return c
 }
 
 // WithName returns the chest after applying a specific name to the block.
@@ -197,9 +225,9 @@ func (c Chest) BreakInfo() BreakInfo {
 		if c.paired {
 			pairPos := c.pairPos(pos)
 			if _, pair, ok := c.unpair(tx, pos); ok {
-				c.paired = false
 				tx.SetBlock(pairPos, pair, nil)
 			}
+			c.paired = false
 		}
 
 		for _, i := range c.Inventory(tx, pos).Clear() {
@@ -275,25 +303,7 @@ func (c Chest) unpair(tx *world.Tx, pos cube.Pos) (ch, pair Chest, ok bool) {
 		c.close(tx, pos)
 	}
 
-	c.inventory = c.inventory.Clone(func(slot int, _, after item.Stack) {
-		c.viewerMu.RLock()
-		defer c.viewerMu.RUnlock()
-		for viewer := range c.viewers {
-			viewer.ViewSlotChange(slot, after)
-		}
-	})
-	pair.inventory = pair.inventory.Clone(func(slot int, _, after item.Stack) {
-		pair.viewerMu.RLock()
-		defer pair.viewerMu.RUnlock()
-		for viewer := range pair.viewers {
-			viewer.ViewSlotChange(slot, after)
-		}
-	})
-	c.paired, pair.paired = false, false
-	c.viewerMu, pair.viewerMu = new(sync.RWMutex), new(sync.RWMutex)
-	c.viewers, pair.viewers = make(map[ContainerViewer]struct{}, 1), make(map[ContainerViewer]struct{}, 1)
-	c.pairInv, pair.pairInv = nil, nil
-	return c, pair, true
+	return c.single(), pair.single(), true
 }
 
 // pairPos returns the position of the chest that this chest is paired with.
