@@ -8,6 +8,7 @@ import (
 	"math"
 	"net"
 	"slices"
+	"sync/atomic"
 	"time"
 	_ "unsafe" // Imported for compiler directives.
 
@@ -1381,10 +1382,20 @@ func gameTypeFromMode(mode world.GameMode) int32 {
 	return packet.GameTypeSurvival
 }
 
-// The following functions use the go:linkname directive in order to make sure the item.byID and item.toID
-// functions do not need to be exported.
+// The following functions use the go:linkname directive in order to make sure the functions that they link to do not
+// need to be exported.
 
 // noinspection ALL
 //
 //go:linkname item_id github.com/df-mc/dragonfly/server/item.id
 func item_id(s item.Stack) int32
+
+// noinspection ALL
+//
+//go:linkname world_handleRuntimeID github.com/df-mc/dragonfly/server/world.handleRuntimeID
+func world_handleRuntimeID(e *world.EntityHandle) uint64
+
+// noinspection ALL
+//
+//go:linkname world_handleMovement github.com/df-mc/dragonfly/server/world.handleMovement
+func world_handleMovement(e *world.EntityHandle) *atomic.Value

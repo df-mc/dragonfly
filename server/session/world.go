@@ -21,6 +21,7 @@ import (
 	"github.com/go-gl/mathgl/mgl32"
 	"github.com/go-gl/mathgl/mgl64"
 	"github.com/google/uuid"
+	"github.com/sandertv/gophertunnel/minecraft"
 	"github.com/sandertv/gophertunnel/minecraft/nbt"
 	"github.com/sandertv/gophertunnel/minecraft/protocol"
 	"github.com/sandertv/gophertunnel/minecraft/protocol/packet"
@@ -58,19 +59,11 @@ func (s *Session) ViewEntity(e world.Entity) {
 	if s.entityHidden(e) {
 		return
 	}
-	var runtimeID uint64
-
-	_, controllable := e.(Controllable)
+	runtimeID := world_handleRuntimeID(e.H())
 
 	s.entityMutex.Lock()
-	if id, ok := s.entityRuntimeIDs[e.H()]; ok && controllable {
-		runtimeID = id
-	} else {
-		s.currentEntityRuntimeID += 1
-		runtimeID = s.currentEntityRuntimeID
-		s.entityRuntimeIDs[e.H()] = runtimeID
-		s.entities[runtimeID] = e.H()
-	}
+	s.entityRuntimeIDs[e.H()] = runtimeID
+	s.entities[runtimeID] = e.H()
 	s.entityMutex.Unlock()
 
 	yaw, pitch := e.Rotation().Elem()
@@ -183,9 +176,10 @@ func (s *Session) HideEntity(e world.Entity) {
 
 	s.entityMutex.Lock()
 	id, ok := s.entityRuntimeIDs[e.H()]
+	delete(s.entities, id)
 	if _, controllable := e.(Controllable); !controllable {
+		// Players stay known to the client, because they may still be in its player list.
 		delete(s.entityRuntimeIDs, e.H())
-		delete(s.entities, id)
 	}
 	s.entityMutex.Unlock()
 	if !ok {
@@ -221,12 +215,41 @@ func (s *Session) viewEntityAbsoluteMovement(id uint64, e world.Entity, pos mgl6
 	if authoritative {
 		flags |= packet.MoveFlagTeleport
 	}
-	s.writePacket(&packet.MoveActorAbsolute{
+	pk := packet.MoveActorAbsolute{
 		EntityRuntimeID: id,
 		Position:        vec64To32(pos.Add(entityOffset(e))),
 		Rotation:        vec64To32(mgl64.Vec3{rot.Pitch(), rot.Yaw(), rot.Yaw()}),
 		Flags:           flags,
-	})
+	}
+	if s.rawConn != nil && id > selfEntityRuntimeID {
+		s.writePacket(encodeMovement(e.H(), pk))
+		return
+	}
+	// The connection may convert the packet, or the runtime ID is specific to this session, so it can't be shared. The
+	// packet is copied so that it is only moved to the heap here.
+	unshared := pk
+	s.writePacket(&unshared)
+}
+
+// encodedMovement is a movement packet encoded using the latest protocol. It is shared between sessions and must not be
+// modified.
+type encodedMovement struct {
+	packet.MoveActorAbsolute
+	buf bytes.Buffer
+}
+
+// encodeMovement encodes a movement of the entity. The last encoded movement of the entity is returned if it is equal,
+// so that a movement is encoded only once for all viewers.
+func encodeMovement(e *world.EntityHandle, pk packet.MoveActorAbsolute) *encodedMovement {
+	last := world_handleMovement(e)
+	if m, ok := last.Load().(*encodedMovement); ok && m.MoveActorAbsolute == pk {
+		return m
+	}
+	m := &encodedMovement{MoveActorAbsolute: pk, buf: *bytes.NewBuffer(make([]byte, 0, 32))}
+	_ = (&packet.Header{PacketID: m.ID()}).Write(&m.buf)
+	m.Marshal(minecraft.DefaultProtocol.NewWriter(&m.buf, 0))
+	last.Store(m)
+	return m
 }
 
 // ViewEntityVelocity ...

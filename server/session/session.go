@@ -38,6 +38,7 @@ type Session struct {
 
 	ent      *world.EntityHandle
 	conn     Conn
+	rawConn  io.Writer // Accepts encoded packets for conn. Nil if conn does not support this.
 	handlers map[uint32]packetHandler
 	packets  chan packet.Packet
 
@@ -52,13 +53,12 @@ type Session struct {
 	teleportPos atomic.Pointer[mgl64.Vec3]
 
 	entityMutex sync.RWMutex
-	// currentEntityRuntimeID holds the runtime ID assigned to the last entity. It is incremented for every
-	// entity spawned to the session.
-	currentEntityRuntimeID uint64
-	// entityRuntimeIDs holds the runtime IDs of entities shown to the session.
+	// entityRuntimeIDs holds the runtime IDs of entities known to the client. This includes players that are in its
+	// player list, but not currently shown.
 	entityRuntimeIDs map[*world.EntityHandle]uint64
-	entities         map[uint64]*world.EntityHandle
-	hiddenEntities   map[uuid.UUID]struct{}
+	// entities holds the entities currently shown to the client. The client may only interact with these.
+	entities       map[uint64]*world.EntityHandle
+	hiddenEntities map[uuid.UUID]struct{}
 
 	// heldSlot is the slot in the inventory that the controllable is holding.
 	heldSlot                     *uint32
@@ -200,26 +200,26 @@ func (conf Config) New(conn Conn) *Session {
 
 	s := &Session{}
 	*s = Session{
-		openChunkTransactions:  make([]map[uint64]struct{}, 0, 8),
-		closeBackground:        make(chan struct{}),
-		handlers:               map[uint32]packetHandler{},
-		packets:                make(chan packet.Packet, 256),
-		entityRuntimeIDs:       map[*world.EntityHandle]uint64{},
-		entities:               map[uint64]*world.EntityHandle{},
-		hiddenEntities:         map[uuid.UUID]struct{}{},
-		blobs:                  map[uint64][]byte{},
-		chunkRadius:            int32(r),
-		maxChunkRadius:         int32(conf.MaxChunkRadius),
-		emoteChatMuted:         conf.EmoteChatMuted,
-		conn:                   conn,
-		currentEntityRuntimeID: 1,
-		heldSlot:               new(uint32),
-		recipes:                make(map[uint32]recipe.Recipe),
-		conf:                   conf,
-		hudUpdates:             make(map[hud.Element]bool),
-		hiddenHud:              make(map[hud.Element]struct{}),
-		debugShapes:            make(map[int]debug.Shape),
-		debugShapeUpdates:      make([]debugShapeUpdate, 0, 256),
+		openChunkTransactions: make([]map[uint64]struct{}, 0, 8),
+		closeBackground:       make(chan struct{}),
+		handlers:              map[uint32]packetHandler{},
+		packets:               make(chan packet.Packet, 256),
+		entityRuntimeIDs:      map[*world.EntityHandle]uint64{},
+		entities:              map[uint64]*world.EntityHandle{},
+		hiddenEntities:        map[uuid.UUID]struct{}{},
+		blobs:                 map[uint64][]byte{},
+		chunkRadius:           int32(r),
+		maxChunkRadius:        int32(conf.MaxChunkRadius),
+		emoteChatMuted:        conf.EmoteChatMuted,
+		conn:                  conn,
+		rawConn:               rawConn(conn),
+		heldSlot:              new(uint32),
+		recipes:               make(map[uint32]recipe.Recipe),
+		conf:                  conf,
+		hudUpdates:            make(map[hud.Element]bool),
+		hiddenHud:             make(map[hud.Element]struct{}),
+		debugShapes:           make(map[int]debug.Shape),
+		debugShapeUpdates:     make([]debugShapeUpdate, 0, 256),
 	}
 	s.viewLayer = world.NewViewLayer(s)
 	s.openedWindow.Store(inventory.New(1, nil))
@@ -249,7 +249,7 @@ func (conf Config) New(conn Conn) *Session {
 			case <-s.closeBackground:
 				return
 			case pk := <-s.packets:
-				_ = conn.WritePacket(pk)
+				s.sendPacket(pk)
 			}
 		}
 	}()
@@ -666,6 +666,24 @@ func (s *Session) writePacket(pk packet.Packet) {
 	case s.packets <- pk:
 	case <-s.closeBackground:
 	}
+}
+
+// sendPacket sends a packet queued by writePacket to the connection.
+func (s *Session) sendPacket(pk packet.Packet) {
+	if m, ok := pk.(*encodedMovement); ok {
+		_, _ = s.rawConn.Write(m.buf.Bytes())
+		return
+	}
+	_ = s.conn.WritePacket(pk)
+}
+
+// rawConn returns conn as an io.Writer if packets encoded using the latest protocol may be written to it directly, or
+// nil otherwise. Types embedding a *minecraft.Conn are excluded, because they may override WritePacket.
+func rawConn(conn Conn) io.Writer {
+	if c, ok := conn.(*minecraft.Conn); ok && c.Proto() == minecraft.DefaultProtocol {
+		return c
+	}
+	return nil
 }
 
 // actorIdentifier represents the structure of an actor identifier sent over the network.
