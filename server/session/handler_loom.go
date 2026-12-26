@@ -6,6 +6,7 @@ import (
 	"github.com/df-mc/dragonfly/server/item"
 	"github.com/df-mc/dragonfly/server/world"
 	"github.com/sandertv/gophertunnel/minecraft/protocol"
+	"slices"
 )
 
 const (
@@ -15,6 +16,8 @@ const (
 	loomDyeSlot = 0x0a
 	// loomPatternSlot is the slot index of the pattern item in the loom table.
 	loomPatternSlot = 0x0b
+	// maxBannerPatterns is the number of pattern layers that a banner may have.
+	maxBannerPatterns = 6
 )
 
 // handleLoomCraft handles a CraftLoomRecipe stack request action made using a loom table.
@@ -42,6 +45,9 @@ func (h *ItemStackRequestHandler) handleLoomCraft(a *protocol.CraftLoomRecipeSta
 	}
 	if b.Illager {
 		return fmt.Errorf("input item is an illager banner")
+	}
+	if len(b.Patterns) >= maxBannerPatterns {
+		return fmt.Errorf("input item already has %v patterns", len(b.Patterns))
 	}
 
 	// Do the same with the input dye.
@@ -83,8 +89,9 @@ func (h *ItemStackRequestHandler) handleLoomCraft(a *protocol.CraftLoomRecipeSta
 		}
 	}
 
-	// Add a new pattern layer onto the banner, and create the result.
-	b.Patterns = append(b.Patterns, block.BannerPatternLayer{
+	// Add a new pattern layer onto the banner, and create the result. The patterns are cloned because they are shared
+	// with the banners left in the input slot.
+	b.Patterns = append(slices.Clone(b.Patterns), block.BannerPatternLayer{
 		Type:   expectedPattern,
 		Colour: d.Colour,
 	})

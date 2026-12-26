@@ -7,6 +7,8 @@ import (
 	"github.com/df-mc/dragonfly/server/item"
 	"github.com/df-mc/dragonfly/server/item/inventory"
 	"github.com/df-mc/dragonfly/server/world"
+	"github.com/go-gl/mathgl/mgl32"
+	"github.com/go-gl/mathgl/mgl64"
 	"github.com/sandertv/gophertunnel/minecraft/protocol"
 	"github.com/sandertv/gophertunnel/minecraft/protocol/packet"
 )
@@ -207,13 +209,35 @@ func (h *InventoryTransactionHandler) handleUseItemTransaction(data *protocol.Us
 	case protocol.UseItemActionBreakBlock:
 		c.BreakBlock(pos)
 	case protocol.UseItemActionClickBlock:
-		c.UseItemOnBlock(pos, cube.Face(data.BlockFace), vec32To64(data.ClickedPosition))
+		clickPos, ok := parseClickedPosition(data.ClickedPosition)
+		if !ok {
+			s.conf.Log.Debug("process packet: InventoryTransaction: clicked position is not within the block", "pos", fmt.Sprint(data.ClickedPosition))
+			return nil
+		}
+		c.UseItemOnBlock(pos, cube.Face(data.BlockFace), clickPos)
 	case protocol.UseItemActionClickAir:
 		c.UseItem()
 	default:
 		return fmt.Errorf("unhandled UseItem ActionType %v", data.ActionType)
 	}
 	return nil
+}
+
+// parseClickedPosition converts a clicked position, relative to the block clicked, to a mgl64.Vec3 with values in the
+// range 0-1. It returns false if the position is not within the block.
+func parseClickedPosition(pos mgl32.Vec3) (mgl64.Vec3, bool) {
+	// Rounding and shapes that slightly exceed their block can put a legitimate click just outside the block.
+	const tolerance = 0.1
+
+	clickPos := vec32To64(pos)
+	for i, v := range clickPos {
+		// This condition is also false for NaN.
+		if !(v >= -tolerance && v <= 1+tolerance) {
+			return mgl64.Vec3{}, false
+		}
+		clickPos[i] = mgl64.Clamp(v, 0, 1)
+	}
+	return clickPos, true
 }
 
 // handleReleaseItemTransaction ...

@@ -14,6 +14,17 @@ import (
 	"time"
 )
 
+const (
+	// maxStackRequests is the number of item stack requests that may be in a single packet. Clients may send one for
+	// every slot that a stack is spread over.
+	maxStackRequests = 128
+	// maxStackRequestActions is the number of actions that all requests in a single packet may have combined. Crafting
+	// with the recipe book may already need over 50 for one request.
+	maxStackRequestActions = 512
+	// maxResponseChanges is the number of requests for which slot changes may be unacknowledged by the client.
+	maxResponseChanges = 256
+)
+
 // ItemStackRequestHandler handles the ItemStackRequest packet. It handles the actions done within the
 // inventory.
 type ItemStackRequestHandler struct {
@@ -45,7 +56,9 @@ type changeInfo struct {
 // Handle ...
 func (h *ItemStackRequestHandler) Handle(p packet.Packet, s *Session, tx *world.Tx, c Controllable) error {
 	pk := p.(*packet.ItemStackRequest)
-	h.current = time.Now()
+	if err := verifyStackRequests(pk.Requests...); err != nil {
+		return err
+	}
 
 	s.inTransaction.Store(true)
 	defer s.inTransaction.Store(false)
@@ -60,9 +73,21 @@ func (h *ItemStackRequestHandler) Handle(p packet.Packet, s *Session, tx *world.
 	return nil
 }
 
+// verifyStackRequests returns an error if the requests from a single packet exceed the limits on requests and actions.
+func verifyStackRequests(requests ...protocol.ItemStackRequest) error {
+	var actions int
+	for _, req := range requests {
+		actions += len(req.Actions)
+	}
+	if len(requests) > maxStackRequests || actions > maxStackRequestActions {
+		return fmt.Errorf("too many item stack requests in packet: %v requests with %v actions", len(requests), actions)
+	}
+	return nil
+}
+
 // handleRequest resolves a single item stack request from the client.
 func (h *ItemStackRequestHandler) handleRequest(req protocol.ItemStackRequest, s *Session, tx *world.Tx, c Controllable) (err error) {
-	h.currentRequest = req.RequestID
+	h.currentRequest, h.current = req.RequestID, time.Now()
 	defer func() {
 		if err != nil {
 			h.reject(req.RequestID, s, tx)
@@ -71,6 +96,10 @@ func (h *ItemStackRequestHandler) handleRequest(req protocol.ItemStackRequest, s
 		h.resolve(req.RequestID, s)
 		h.ignoreDestroy = false
 	}()
+
+	if err = h.verifyResponseChanges(req.RequestID); err != nil {
+		return err
+	}
 
 	for _, action := range req.Actions {
 		switch a := action.(type) {
@@ -326,9 +355,6 @@ func (h *ItemStackRequestHandler) verifySlot(slot protocol.StackRequestSlotInfo,
 	if err := h.tryAcknowledgeChanges(s, tx, slot); err != nil {
 		return err
 	}
-	if len(h.responseChanges) > 256 {
-		return fmt.Errorf("too many unacknowledged request slot changes")
-	}
 	inv, _ := s.invByID(int32(slot.Container.ContainerID), tx)
 
 	i, err := h.itemInSlot(slot, s, tx)
@@ -377,23 +403,42 @@ func (h *ItemStackRequestHandler) tryAcknowledgeChanges(s *Session, tx *world.Tx
 	if !ok {
 		return fmt.Errorf("could not find container with id %v", slot.Container.ContainerID)
 	}
+	h.removeResponseChanges(func(changed *inventory.Inventory, index byte) bool {
+		return index == slot.Slot && slot.StackNetworkID >= 0 && changed == inv
+	})
+	return nil
+}
 
+// verifyResponseChanges returns an error if the slot changes of a request with the ID passed cannot be cached because
+// too many requests are still unacknowledged.
+func (h *ItemStackRequestHandler) verifyResponseChanges(id int32) error {
+	if _, ok := h.responseChanges[id]; ok || len(h.responseChanges) < maxResponseChanges {
+		return nil
+	}
+	h.removeResponseChanges(func(*inventory.Inventory, byte) bool { return false })
+	if len(h.responseChanges) >= maxResponseChanges {
+		return fmt.Errorf("too many unacknowledged request slot changes")
+	}
+	return nil
+}
+
+// removeResponseChanges removes all cached response changes that have expired or for which acknowledged returns true.
+func (h *ItemStackRequestHandler) removeResponseChanges(acknowledged func(inv *inventory.Inventory, slot byte) bool) {
 	for requestID, containerChanges := range h.responseChanges {
-		for newInv, changes := range containerChanges {
-			for slotIndex, val := range changes {
-				if (slot.Slot == slotIndex && slot.StackNetworkID >= 0 && newInv == inv) || h.current.Sub(val.timestamp) > time.Second*5 {
-					delete(changes, slotIndex)
+		for inv, changes := range containerChanges {
+			for slot, val := range changes {
+				if acknowledged(inv, slot) || h.current.Sub(val.timestamp) > time.Second*5 {
+					delete(changes, slot)
 				}
 			}
 			if len(changes) == 0 {
-				delete(containerChanges, newInv)
+				delete(containerChanges, inv)
 			}
 		}
 		if len(containerChanges) == 0 {
 			delete(h.responseChanges, requestID)
 		}
 	}
-	return nil
 }
 
 // itemInSlot looks for the item in the slot as indicated by the slot info passed.

@@ -3,6 +3,7 @@ package session
 import (
 	"fmt"
 	"math/rand/v2"
+	"unicode/utf8"
 
 	"github.com/df-mc/dragonfly/server/block"
 	"github.com/df-mc/dragonfly/server/item"
@@ -16,6 +17,8 @@ const (
 	anvilInputSlot = 0x1
 	// anvilMaterialSlot is the slot index of the material in the anvil.
 	anvilMaterialSlot = 0x2
+	// maxAnvilNameLength is the number of characters that may be in the new name of an item.
+	maxAnvilNameLength = 50
 )
 
 // handleCraftRecipeOptional handles the CraftRecipeOptional request action, sent when taking a result from an anvil
@@ -31,8 +34,14 @@ func (h *ItemStackRequestHandler) handleCraftRecipeOptional(a *protocol.CraftRec
 	if !ok {
 		return fmt.Errorf("no anvil container opened")
 	}
-	if index := int(a.FilterStringIndex); len(filterStrings) > 0 && (index < 0 || index >= len(filterStrings)) {
-		return fmt.Errorf("filter string index %v is out of bounds", a.FilterStringIndex)
+	if len(filterStrings) > 0 {
+		index := int(a.FilterStringIndex)
+		if index < 0 || index >= len(filterStrings) {
+			return fmt.Errorf("filter string index %v is out of bounds", a.FilterStringIndex)
+		}
+		if name := filterStrings[index]; !utf8.ValidString(name) || utf8.RuneCountInString(name) > maxAnvilNameLength {
+			return fmt.Errorf("item name must be valid UTF-8 of at most %v characters", maxAnvilNameLength)
+		}
 	}
 
 	input, _ := h.itemInSlot(protocol.StackRequestSlotInfo{

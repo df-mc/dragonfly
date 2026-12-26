@@ -215,7 +215,12 @@ func (w *World) EntityRegistry() EntityRegistry {
 // at that position, the chunk is loaded, or generated if it could not be found
 // in the world save, and the block returned.
 func (tx *Tx) block(pos cube.Pos) Block {
-	return tx.World().blockInChunk(tx.chunk(chunkPosFromBlockPos(pos)), pos)
+	w := tx.World()
+	if pos.OutOfBounds(w.ra) {
+		// Fast way out.
+		return w.conf.Blocks.Air()
+	}
+	return w.blockInChunk(tx.chunk(chunkPosFromBlockPos(pos)), pos)
 }
 
 // blockLoaded reads a block from a position only if its chunk is already loaded.
