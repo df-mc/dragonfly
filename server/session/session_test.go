@@ -30,6 +30,7 @@ func TestSessionChunksDirty(t *testing.T) {
 
 	conn := &testConn{id: uuid.NewString(), closed: make(chan struct{})}
 	s := session.Config{Log: log, MaxChunkRadius: 4, List: session.NewList(), HandleStop: func(*world.Tx, session.Controllable) {}}.New(conn)
+	t.Cleanup(s.CloseConnection)
 	h := world.EntitySpawnOpts{ID: uuid.MustParse(conn.id)}.New(player.Type, player.Config{Session: s, Name: "test"})
 	s.SetHandle(h, skin.Skin{})
 
@@ -85,7 +86,12 @@ func TestSessionChunksDirty(t *testing.T) {
 			t.Errorf("change radius: %v", err)
 		}
 	})
-	change("add at unviewed position", allSmall, func(tx *world.Tx, p *player.Player) {
+	change("expand radius", all-allSmall, func(tx *world.Tx, p *player.Player) {
+		if err := new(session.RequestChunkRadiusHandler).Handle(&packet.RequestChunkRadius{ChunkRadius: 4}, s, tx, p); err != nil {
+			t.Errorf("expand radius: %v", err)
+		}
+	})
+	change("add at unviewed position", all, func(tx *world.Tx, p *player.Player) {
 		tx.AddEntityAt(tx.RemoveEntity(p), mgl64.Vec3{-10000, 0, -10000})
 	})
 
@@ -99,7 +105,7 @@ func TestSessionChunksDirty(t *testing.T) {
 			t.Error("switch world: change did not mark chunks dirty")
 		}
 	})
-	settle("switch world", allSmall)
+	settle("switch world", all)
 }
 
 // testConn is a session.Conn that counts chunks written and never reads any packets.

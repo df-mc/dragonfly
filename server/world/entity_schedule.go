@@ -34,7 +34,9 @@ func (e *EntityHandle) schedule(f func(tx *Tx, e Entity) error, inline bool) *Ta
 		task.failIfPending(ErrEntityClosed)
 		return task
 	}
-	task.setCancel(e.wakeScheduled)
+	if !inline {
+		task.setCancel(e.wakeScheduled)
+	}
 	w := e.trackCloseSchedule(task)
 	if !task.pending() {
 		return task
