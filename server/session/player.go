@@ -1147,7 +1147,7 @@ func deleteDamage(st protocol.ItemStack) protocol.ItemStack {
 
 const (
 	// maxSkinImageSize is the combined size in bytes of all images in a skin. A 128x128 image takes up 64 KiB.
-	maxSkinImageSize = 2 << 20
+	maxSkinImageSize = 4 << 20
 	// maxSkinGeometrySize is the combined size in bytes of the JSON data in a skin.
 	maxSkinGeometrySize = 1 << 20
 	// maxSkinAnimations is the number of animations in a skin. Clients generally send at most one of each type.

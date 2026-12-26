@@ -486,7 +486,7 @@ func TestInvalidPacketsCloseSession(t *testing.T) {
 		"book page not UTF-8":  {pk: page("\xff")},
 
 		"animated skin": {pk: skinWith(func(sk *protocol.Skin) {
-			sk.Animations = []protocol.SkinAnimation{{ImageWidth: 128, ImageHeight: 128 * 8, ImageData: make([]byte, 128*128*8*4), AnimationType: protocol.SkinAnimationBody128x128, FrameCount: 8}}
+			sk.Animations = []protocol.SkinAnimation{{ImageWidth: 128, ImageHeight: 128 * 32, ImageData: make([]byte, 128*128*32*4), AnimationType: protocol.SkinAnimationBody128x128, FrameCount: 32}}
 		}), valid: true},
 		"skin geometry too large": {pk: skinWith(func(sk *protocol.Skin) {
 			sk.SkinGeometry = []byte(`{"a":"` + strings.Repeat("a", 1<<20) + `"}`)
@@ -499,7 +499,7 @@ func TestInvalidPacketsCloseSession(t *testing.T) {
 			}
 		})},
 		"skin images too large": {pk: skinWith(func(sk *protocol.Skin) {
-			sk.SkinImageWidth, sk.SkinImageHeight, sk.SkinData = 1024, 1024, make([]byte, 1024*1024*4)
+			sk.SkinImageWidth, sk.SkinImageHeight, sk.SkinData = 2048, 1024, make([]byte, 2048*1024*4)
 		})},
 		// 65536*65536*4 overflows to 0 as uint32, which matches the length of the empty image.
 		"skin dimensions overflow": {pk: skinWith(func(sk *protocol.Skin) {
