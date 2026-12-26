@@ -11,7 +11,8 @@ import (
 var (
 	// maxVanillaBiomeID is the highest ID used by vanilla biomes.
 	maxVanillaBiomeID int
-	// biomeDefinitions holds the encoded biomes, or nil if a biome was registered since they were last encoded.
+	// biomeDefinitions holds the encoded biomes, or nil if a biome was registered since they were last encoded. It is
+	// only stored to while biomesMu is locked.
 	biomeDefinitions atomic.Pointer[biomeDefinitionList]
 )
 
@@ -27,26 +28,45 @@ type biomeDefinitionList struct {
 //
 //lint:ignore U1000 Function is used through compiler directives.
 func finaliseBiomeRegistry() {
+	biomesMu.Lock()
+	defer biomesMu.Unlock()
 	for _, b := range biomes {
 		id := b.EncodeBiome()
 		if id > maxVanillaBiomeID {
 			maxVanillaBiomeID = id
 		}
 	}
+	biomeDefinitions.Store(nil)
 }
 
-// BiomeDefinitions returns the list of biome definitions along with the associated StringList. The slices returned
-// are shared between calls and must not be modified.
+// BiomeDefinitions returns the list of biome definitions along with the associated StringList.
 func BiomeDefinitions() ([]protocol.BiomeDefinition, []string) {
+	list := loadBiomeDefinitions()
+	definitions := slices.Clone(list.definitions)
+	for i := range definitions {
+		tags, _ := definitions[i].Tags.Value()
+		definitions[i].Tags = protocol.Option(slices.Clone(tags))
+	}
+	return definitions, slices.Clone(list.strings)
+}
+
+// loadBiomeDefinitions returns the cached biome definitions, encoding them first if needed.
+func loadBiomeDefinitions() *biomeDefinitionList {
+	if list := biomeDefinitions.Load(); list != nil {
+		return list
+	}
+	biomesMu.Lock()
+	defer biomesMu.Unlock()
+
 	list := biomeDefinitions.Load()
 	if list == nil {
 		list = encodeBiomeDefinitions()
 		biomeDefinitions.Store(list)
 	}
-	return list.definitions, list.strings
+	return list
 }
 
-// encodeBiomeDefinitions encodes all registered biomes.
+// encodeBiomeDefinitions encodes all registered biomes. biomesMu must be held by the caller.
 func encodeBiomeDefinitions() *biomeDefinitionList {
 	var (
 		internedStrings     []string

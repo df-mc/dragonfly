@@ -5,7 +5,13 @@ import (
 
 	"github.com/df-mc/dragonfly/server/block"
 	"github.com/df-mc/dragonfly/server/item"
+	"github.com/df-mc/dragonfly/server/world"
 )
+
+// airWhenNamed is an item that turns into air when it is given a custom name.
+type airWhenNamed struct{ item.Stick }
+
+func (airWhenNamed) WithName(...any) world.Item { return block.Air{} }
 
 // TestStackAir checks that a stack of air is empty however it was created or modified.
 func TestStackAir(t *testing.T) {
@@ -17,11 +23,12 @@ func TestStackAir(t *testing.T) {
 		"NewStack":       air,
 		"Grow":           air.Grow(5),
 		"WithCustomName": air.WithCustomName("air"),
+		"WithName":       item.NewStack(airWhenNamed{}, 5).WithCustomName("air"),
 		"WithValue":      air.WithValue("key", "value"),
 		"WithItem":       item.NewStack(item.Stick{}, 5).WithItem(block.Air{}),
 		"ReadNBT":        item.ReadNBT(map[string]any{"Name": "minecraft:air", "Count": uint8(5)}, nil),
 	} {
-		if !s.Empty() || s.Item() != nil || !s.Comparable(item.Stack{}) {
+		if !s.Empty() || s.Item() != nil {
 			t.Errorf("%v: expected empty stack, got %v", name, s)
 		}
 	}

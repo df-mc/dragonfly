@@ -142,7 +142,7 @@ type Conn interface {
 	// exceeded or if the Conn was closed while awaiting a packet.
 	ReadPacket() (pk packet.Packet, err error)
 	// WritePacket writes a packet.Packet to the Conn. An error is returned if the Conn was closed before sending the
-	// packet. Packets may be shared between connections, so WritePacket must not modify the packet passed.
+	// packet.
 	WritePacket(pk packet.Packet) error
 	// StartGameContext starts the game for the Conn with a context to cancel it.
 	StartGameContext(ctx context.Context, data minecraft.GameData) error
@@ -245,8 +245,8 @@ func (conf Config) New(conn Conn) *Session {
 	s.sendBiomes()
 	catalogue := conf.Catalogue.load(s.br)
 	s.recipes = catalogue.recipes
-	s.writePacket(catalogue.creative)
-	s.writePacket(catalogue.crafting)
+	s.writePacket(cloneCreativeContent(catalogue.creative))
+	s.writePacket(cloneCraftingData(catalogue.crafting))
 	s.sendArmourTrimData()
 	s.SendSpeed(0.1)
 	go func() {

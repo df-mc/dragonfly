@@ -42,11 +42,17 @@ func NewStack(t world.Item, count int) Stack {
 	if t == nil {
 		panic("cannot have a stack with item type nil")
 	}
-	if name, _ := t.EncodeItem(); name == "minecraft:air" {
-		// No Stack ever holds air, so that Empty does not need to encode the item.
+	if isAir(t) {
 		return Stack{}
 	}
 	return Stack{item: t, count: count, id: newID()}
+}
+
+// isAir checks if the item passed is air. No Stack may ever hold air, so that Stack.Empty does not need to encode its
+// item.
+func isAir(t world.Item) bool {
+	name, _ := t.EncodeItem()
+	return name == "minecraft:air"
 }
 
 // Count returns the amount of items that is present on the stack. The count is guaranteed never to be
@@ -206,7 +212,9 @@ func (s Stack) AttackDamage() float64 {
 func (s Stack) WithCustomName(a ...any) Stack {
 	s.customName = format(a)
 	if nameable, ok := s.Item().(nameable); ok {
-		s.item = nameable.WithName(a...)
+		if s.item = nameable.WithName(a...); s.item == nil || isAir(s.item) {
+			return Stack{}
+		}
 	}
 	return s
 }

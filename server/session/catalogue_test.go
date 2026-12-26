@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"net"
 	"reflect"
+	"sync"
 	"testing"
+	_ "unsafe" // Imported for compiler directives.
 
 	"github.com/df-mc/dragonfly/server/block"
 	"github.com/df-mc/dragonfly/server/item"
@@ -18,21 +20,34 @@ import (
 	"github.com/sandertv/gophertunnel/minecraft/protocol/packet"
 )
 
-// TestCatalogueShared checks that sessions share packets equal to those sent without a Catalogue.
+// TestCatalogueShared checks that sessions sharing a Catalogue receive the same content as those without one, even if
+// other connections convert their packets in place.
 func TestCatalogueShared(t *testing.T) {
-	registerContent()
-	conf := Config{Catalogue: new(Catalogue)}
-	first, second, uncached := join(conf), join(conf), join(Config{})
-	if first.crafting != second.crafting || first.creative != second.creative {
-		t.Fatal("expected sessions to share the packets of their catalogue")
+	world.DefaultBlockRegistry.Finalize()
+	registerVanilla()
+
+	conf, want := Config{Catalogue: new(Catalogue)}, join(Config{})
+	// Biomes are cached without a Catalogue too, so modifying them could also change want.
+	biomes := fmt.Sprint(want.biomes)
+	first := join(conf)
+	corrupt(reflect.ValueOf(first.packets()))
+	if second := join(conf); !reflect.DeepEqual(second, want) || fmt.Sprint(second.biomes) != biomes {
+		t.Fatal("content changed after modifying the packets of another session")
+	} else if reflect.ValueOf(first.recipes).Pointer() != reflect.ValueOf(second.recipes).Pointer() {
+		t.Fatal("expected sessions to share the recipes of their catalogue")
 	}
-	for i := range uncached.crafting.ShapelessRecipes {
-		// Recipe IDs are random.
-		uncached.crafting.ShapelessRecipes[i].RecipeID = second.crafting.ShapelessRecipes[i].RecipeID
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			c := join(conf)
+			if !reflect.DeepEqual(c, want) {
+				t.Error("content changed while other sessions joined")
+			}
+			corrupt(reflect.ValueOf(c.packets()))
+		})
 	}
-	if !reflect.DeepEqual(second, uncached) {
-		t.Fatalf("shared content differs from uncached content:\n%+v\n%+v", second, uncached)
-	}
+	wg.Wait()
 }
 
 // TestCatalogueRegistration checks that content registered after a join is sent on the next join, without changing the
@@ -55,8 +70,37 @@ func TestCatalogueRegistration(t *testing.T) {
 	}
 }
 
+// TestCatalogueConcurrentRegistration checks that content registered while sessions are joining is never missed.
+func TestCatalogueConcurrentRegistration(t *testing.T) {
+	conf := Config{Catalogue: new(Catalogue)}
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for range 20 {
+			registerContent()
+		}
+	})
+	for range 4 {
+		wg.Go(func() {
+			for range 5 {
+				join(conf)
+			}
+		})
+	}
+	wg.Wait()
+	if got, want := join(conf).counts(), join(Config{}).counts(); got != want {
+		t.Fatalf("expected all registered content to be sent, got %v, want %v", got, want)
+	}
+}
+
+// uncomparableRegistry is a BlockRegistry that panics when compared.
+type uncomparableRegistry struct {
+	world.BlockRegistry
+	_ []int
+}
+
 // TestCatalogueBlockRegistry checks that block runtime IDs are never shared between different block registries.
 func TestCatalogueBlockRegistry(t *testing.T) {
+	world.DefaultBlockRegistry.Finalize()
 	registerContent()
 	custom := world.NewBlockRegistry()
 	custom.RegisterBlockState(world.BlockState{Name: "test:custom"})
@@ -71,16 +115,31 @@ func TestCatalogueBlockRegistry(t *testing.T) {
 		{Catalogue: &b, BlockRegistry: custom},
 		{Catalogue: &a, BlockRegistry: custom},
 		{Catalogue: &a, BlockRegistry: world.DefaultBlockRegistry},
+		{Catalogue: &a, BlockRegistry: uncomparableRegistry{BlockRegistry: custom}},
+		{Catalogue: &a, BlockRegistry: uncomparableRegistry{BlockRegistry: custom}},
 	} {
 		content, want := join(conf), int32(conf.BlockRegistry.BlockRuntimeID(block.Dirt{}))
-		if got := content.creative.Items[0].Item.BlockRuntimeID; got != want {
+		items, recipes := content.creative.Items, content.crafting.ShapelessRecipes
+		if got := items[len(items)-1].Item.BlockRuntimeID; got != want {
 			t.Errorf("join %v: creative item has block runtime ID %v, want %v", i, got, want)
 		}
-		if got := content.crafting.ShapelessRecipes[0].Output[0].BlockRuntimeID; got != want {
+		if got := recipes[len(recipes)-1].Output[0].BlockRuntimeID; got != want {
 			t.Errorf("join %v: recipe output has block runtime ID %v, want %v", i, got, want)
 		}
 	}
 }
+
+// registerVanilla registers all vanilla creative items and recipes.
+var registerVanilla = sync.OnceFunc(func() {
+	registerCreativeItems()
+	registerVanillaRecipes()
+})
+
+//go:linkname registerCreativeItems github.com/df-mc/dragonfly/server/item/creative.registerCreativeItems
+func registerCreativeItems()
+
+//go:linkname registerVanillaRecipes github.com/df-mc/dragonfly/server/item/recipe.registerVanilla
+func registerVanillaRecipes()
 
 // registerContent registers at least one creative item, recipe and biome.
 func registerContent() {
@@ -122,6 +181,11 @@ type content struct {
 	crafting *packet.CraftingData
 }
 
+// packets returns the packets that hold the content.
+func (c content) packets() []packet.Packet {
+	return []packet.Packet{c.biomes, c.creative, c.crafting}
+}
+
 func (c content) counts() [4]int {
 	return [4]int{len(c.recipes), len(c.biomes.BiomeDefinitions), len(c.creative.Groups), len(c.creative.Items)}
 }
@@ -144,7 +208,56 @@ func join(conf Config) (c content) {
 			c.crafting = pk
 		}
 	}
+	// Recipe IDs are random.
+	for i := range c.crafting.ShapedRecipes {
+		c.crafting.ShapedRecipes[i].RecipeID = ""
+	}
+	for i := range c.crafting.ShapelessRecipes {
+		c.crafting.ShapelessRecipes[i].RecipeID = ""
+	}
+	for i := range c.crafting.UserDataShapelessRecipes {
+		c.crafting.UserDataShapelessRecipes[i].RecipeID = ""
+	}
+	for i := range c.crafting.SmithingTransformRecipes {
+		c.crafting.SmithingTransformRecipes[i].RecipeID = ""
+	}
+	for i := range c.crafting.SmithingTrimRecipes {
+		c.crafting.SmithingTrimRecipes[i].RecipeID = ""
+	}
 	return c
+}
+
+// corrupt overwrites everything reachable through v, as a minecraft.Protocol converting a packet in place might.
+func corrupt(v reflect.Value) {
+	if tags, ok := v.Interface().(protocol.Optional[[]uint16]); ok {
+		s, _ := tags.Value()
+		clear(s)
+		return
+	}
+	switch v.Kind() {
+	case reflect.Pointer, reflect.Interface:
+		if !v.IsNil() {
+			corrupt(v.Elem())
+		}
+	case reflect.Struct:
+		for i := range v.NumField() {
+			if v.Type().Field(i).IsExported() {
+				corrupt(v.Field(i))
+			}
+		}
+	case reflect.Slice:
+		for i := range v.Len() {
+			corrupt(v.Index(i))
+		}
+	case reflect.Map:
+		for _, k := range v.MapKeys() {
+			corrupt(v.MapIndex(k))
+		}
+		v.Clear()
+	}
+	if v.CanSet() {
+		v.SetZero()
+	}
 }
 
 // joinConn is a Conn that encodes packets before passing them on.

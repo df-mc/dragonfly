@@ -1113,8 +1113,11 @@ func stacksToIngredientItems(_ world.BlockRegistry, inputs []recipe.Item) []prot
 
 // creativeContent returns all creative groups and creative inventory items as a packet.
 func creativeContent(br world.BlockRegistry) *packet.CreativeContent {
-	groups := make([]protocol.CreativeGroup, 0, len(creative.Groups()))
-	for _, group := range creative.Groups() {
+	// The group of an item is registered before the item, so getting items first means no groups can be missing.
+	registeredItems, registeredGroups := creative.Items(), creative.Groups()
+
+	groups := make([]protocol.CreativeGroup, 0, len(registeredGroups))
+	for _, group := range registeredGroups {
 		groups = append(groups, protocol.CreativeGroup{
 			Category: group.Category.Uint8(),
 			Name:     group.Name,
@@ -1122,9 +1125,9 @@ func creativeContent(br world.BlockRegistry) *packet.CreativeContent {
 		})
 	}
 
-	it := make([]protocol.CreativeItem, 0, len(creative.Items()))
-	for index, i := range creative.Items() {
-		group := slices.IndexFunc(creative.Groups(), func(group creative.Group) bool {
+	it := make([]protocol.CreativeItem, 0, len(registeredItems))
+	for index, i := range registeredItems {
+		group := slices.IndexFunc(registeredGroups, func(group creative.Group) bool {
 			return group.Name == i.Group
 		})
 		if group < 0 {
