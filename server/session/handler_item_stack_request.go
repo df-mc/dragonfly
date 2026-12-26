@@ -300,11 +300,14 @@ func (h *ItemStackRequestHandler) handleDrop(a *protocol.DropStackRequestAction,
 	h.onResolve(func() {
 		// Handlers expect the item to still be in its slot while it is dropped, which also keeps it there if they cancel.
 		current, _ := source.inv.Item(source.slot)
-		h.setItem(source, a.Source, dropped.Grow(current.Count()))
-
-		n := c.Drop(dropped)
-		if current, _ = source.inv.Item(source.slot); n > 0 && current.Comparable(dropped) {
-			h.setItem(source, a.Source, current.Grow(-n))
+		if current.Empty() || current.Comparable(dropped) {
+			h.setItem(source, a.Source, dropped.Grow(current.Count()))
+			n := c.Drop(dropped)
+			if current, _ = source.inv.Item(source.slot); n > 0 && current.Comparable(dropped) {
+				h.setItem(source, a.Source, current.Grow(-n))
+			}
+		} else {
+			c.Drop(dropped)
 		}
 	})
 	return nil

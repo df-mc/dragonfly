@@ -92,14 +92,10 @@ func (c Chest) tryPair(tx *world.Tx, pos cube.Pos) (*inventory.Inventory, bool) 
 	return c.inventory, false
 }
 
-// pairPresent checks if the chest that this chest shares its inventory with was not removed or replaced. The other
-// chest is not loaded to check this.
+// pairPresent checks if the chest that this chest shares its inventory with is loaded and still shares the same
+// paired inventory. Loading an unloaded partner ensures mutations cannot target a stale detached half.
 func (c Chest) pairPresent(tx *world.Tx, pos cube.Pos) bool {
-	b, ok := tx.BlockLoaded(c.pairPos(pos))
-	if !ok {
-		return true
-	}
-	pair, ok := b.(Chest)
+	pair, ok := tx.Block(c.pairPos(pos)).(Chest)
 	return ok && pair.pairInv == c.pairInv
 }
 
