@@ -11,6 +11,7 @@ import (
 type chunkRequest struct {
 	pos       ChunkPos
 	callbacks []chunkCallback
+	added     bool
 	signalled bool
 
 	done   chan struct{}
@@ -23,7 +24,8 @@ type chunkRequest struct {
 // Config.ChunkLoadWorkers is not set.
 const defaultChunkLoadWorkers = 1
 
-// chunkCallback is called with a chunk once it has been added to the world.
+// chunkCallback is called with a chunk once it has been added to the world, or
+// with nil if the chunk is not available and must be requested again.
 type chunkCallback = func(tx *Tx, col *Column)
 
 // chunkWorkerPool runs chunk requests on a fixed number of background workers.
@@ -40,10 +42,13 @@ func newChunkWorkerPool(w *World) *chunkWorkerPool {
 	return &chunkWorkerPool{w: w, queue: make(chan *chunkRequest, 4096)}
 }
 
-// doImmediate blocks until the chunk is ready and returns it.
+// doImmediate blocks until the chunk is ready, adds it to the world and
+// returns it. Callers waiting for the chunk are called after the current
+// callback, because they may already be on the stack below doImmediate.
 func (r *chunkRequest) doImmediate(tx *Tx) *Column {
 	<-r.done
-	r.signal(tx)
+	r.add(tx)
+	tx.Defer(r.signal)
 	return r.result
 }
 
@@ -111,13 +116,12 @@ func (p *chunkWorkerPool) drainAndAbort() {
 	}
 }
 
-// signal adds the finished chunk to the world and calls all callers waiting
-// for it. It always runs inside a world transaction.
-func (r *chunkRequest) signal(tx *Tx) {
-	if r.signalled {
+// add adds the finished chunk to the world, at most once.
+func (r *chunkRequest) add(tx *Tx) {
+	if r.added {
 		return
 	}
-	r.signalled = true
+	r.added = true
 
 	w := tx.World()
 	pos := r.pos
@@ -128,16 +132,28 @@ func (r *chunkRequest) signal(tx *Tx) {
 	}
 	if r.err != nil {
 		w.conf.Log.Error("load chunk: "+r.err.Error(), "X", pos[0], "Z", pos[1])
-		for _, recv := range r.callbacks {
-			recv(tx, nil)
-		}
 		return
 	}
 	r.result = w.addChunk(pos, r.col)
+}
+
+// signal adds the finished chunk to the world if doImmediate did not do so yet
+// and calls all callers waiting for it.
+func (r *chunkRequest) signal(tx *Tx) {
+	if r.signalled {
+		return
+	}
+	r.signalled = true
+	r.add(tx)
+
+	w := tx.World()
 	if w.closed.Load() {
 		return
 	}
+	// The chunk may have been unloaded since it was added, so r.result could be
+	// a column that is no longer part of the world.
+	col := w.chunks[r.pos]
 	for _, recv := range r.callbacks {
-		recv(tx, r.result)
+		recv(tx, col)
 	}
 }

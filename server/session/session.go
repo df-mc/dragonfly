@@ -511,11 +511,13 @@ func (s *Session) background() {
 // sendChunks sends the next up to 4 chunks to the connection. What chunks are loaded depends on the connection of
 // the chunk loader and the chunks that were previously loaded.
 func (s *Session) sendChunks(tx *world.Tx, c Controllable) {
-	var worldSwitched bool
-	if w := tx.World(); s.chunkLoader.World() != w && w != nil {
-		worldSwitched = true
+	w, old := tx.World(), s.chunkLoader.World()
+	worldSwitched := old != nil && old != w
+	if worldSwitched {
 		s.handleWorldSwitch(w, tx, c)
 	}
+	// The chunk loader ignored any radius requested between the player entering w and the world switch above.
+	s.chunkLoader.ChangeRadius(tx, int(s.chunkRadius))
 	pos := c.Position()
 	s.chunkLoader.Move(tx, pos)
 	chunkPos := world.ChunkPos{int32(pos[0]) << 4, int32(pos[2]) << 4}
@@ -537,7 +539,8 @@ func (s *Session) sendChunks(tx *world.Tx, c Controllable) {
 	s.chunkLoader.Load(tx, toLoad)
 }
 
-// handleWorldSwitch handles the player of the Session switching worlds.
+// handleWorldSwitch handles the player of the Session switching worlds. Packet handlers must not call it: it changes the
+// loading screen ID expected from the client, whose response to an earlier dimension change may still be in flight.
 func (s *Session) handleWorldSwitch(w *world.World, tx *world.Tx, c Controllable) {
 	if s.conn.ClientCacheEnabled() {
 		s.blobMu.Lock()
