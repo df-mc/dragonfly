@@ -17,7 +17,9 @@ var Global = New()
 // implements the io.Writer and io.StringWriter interfaces. fmt.Fprintf and
 // fmt.Fprint may be used to write formatted messages to the chat.
 type Chat struct {
-	m           sync.Mutex
+	sendMu sync.Mutex // Held while sending a message. Locked before m.
+
+	m           sync.Mutex // Guards subscribers. Not held while calling a Subscriber.
 	subscribers map[uuid.UUID]Subscriber
 }
 
@@ -34,6 +36,8 @@ func (chat *Chat) Write(p []byte) (n int, err error) {
 
 // WriteString writes a string s to the chat.
 func (chat *Chat) WriteString(s string) (n int, err error) {
+	chat.sendMu.Lock()
+	defer chat.sendMu.Unlock()
 	for _, subscriber := range chat.snapshot() {
 		subscriber.Message(s)
 	}
@@ -45,6 +49,8 @@ func (chat *Chat) WriteString(s string) (n int, err error) {
 // of subscribers if they implement Translator. Subscribers that do not
 // implement Translator have the fallback message sent.
 func (chat *Chat) Writet(t Translation, a ...any) {
+	chat.sendMu.Lock()
+	defer chat.sendMu.Unlock()
 	for _, subscriber := range chat.snapshot() {
 		if translator, ok := subscriber.(Translator); ok {
 			translator.Messaget(t, a...)
@@ -55,7 +61,7 @@ func (chat *Chat) Writet(t Translation, a ...any) {
 }
 
 // snapshot returns the current subscribers, so that they can be sent messages
-// without holding chat.m: a Subscriber may call methods on the Chat.
+// without holding chat.m.
 func (chat *Chat) snapshot() []Subscriber {
 	chat.m.Lock()
 	defer chat.m.Unlock()

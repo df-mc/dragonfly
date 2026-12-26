@@ -333,42 +333,33 @@ func TestEntityDoReleasedDuringHandleCloseDoesNotRun(t *testing.T) {
 	}
 }
 
-// Transactions still queued when the queue closes must release their waiters.
-func TestHandleTransactionsReleasesQueuedOnClose(t *testing.T) {
-	const n = 32
-	w := &World{queue: make(chan transaction, n*3), queueClosing: make(chan struct{})}
-	cond := sync.NewCond(&sync.Mutex{})
+// Transactions still queued when the queue closes must release their waiters
+// without running.
+func TestHandleTransactionsFailsQueuedOnClose(t *testing.T) {
+	w := &World{queue: make(chan transaction, 3), queueClosing: make(chan struct{})}
+	run := func(*Tx) { t.Error("transaction ran after the queue closed") }
 
-	var normal []chan struct{}
-	var weak []chan bool
-	var tasks []*Task
-	for range n {
-		ntx := normalTransaction{c: make(chan struct{}), f: func(*Tx) {}}
-		wtx := weakTransaction{c: make(chan bool, 1), f: func(*Tx) {}, cond: cond}
-		st := scheduledTransaction{task: newTask(), f: func(*Tx) error { return nil }}
-		w.queue <- ntx
-		w.queue <- wtx
-		w.queue <- st
-		normal, weak, tasks = append(normal, ntx.c), append(weak, wtx.c), append(tasks, st.task)
-	}
+	normal := normalTransaction{c: make(chan struct{}), f: run}
+	weak := weakTransaction{c: make(chan bool, 1), f: run, cond: sync.NewCond(&sync.Mutex{})}
+	scheduled := scheduledTransaction{task: newTask(), f: func(tx *Tx) error {
+		run(tx)
+		return nil
+	}}
+	w.queue <- normal
+	w.queue <- weak
+	w.queue <- scheduled
 	close(w.queueClosing)
 	w.queueing.Add(1)
 	w.handleTransactions()
 
-	for i := range n {
-		select {
-		case <-normal[i]:
-		default:
-			t.Fatalf("normal transaction %v was not released", i)
-		}
-		if len(weak[i]) == 0 {
-			t.Fatalf("weak transaction %v was not released", i)
-		}
-		select {
-		case <-tasks[i].Done():
-		default:
-			t.Fatalf("scheduled task %v was not completed", i)
-		}
+	if !cancelled(normal.c) {
+		t.Error("normal transaction was not released")
+	}
+	if len(weak.c) == 0 || <-weak.c {
+		t.Error("weak transaction was not failed")
+	}
+	if err := scheduled.task.Err(); !errors.Is(err, ErrWorldClosed) {
+		t.Errorf("scheduled task error = %v, want ErrWorldClosed", err)
 	}
 }
 
@@ -432,8 +423,10 @@ func TestEntityDoAfterBeforeAddEntityFailsOnWorldClose(t *testing.T) {
 		defer h.cond.L.Unlock()
 		return h.worldChanged != nil
 	}
-	for !waiting() {
-		time.Sleep(time.Millisecond)
+	for ctx := testContext(t); !waiting(); time.Sleep(time.Millisecond) {
+		if ctx.Err() != nil {
+			t.Fatal("delayed task did not start waiting for a world")
+		}
 	}
 	<-w.exec(func(tx *Tx) { tx.AddEntity(h) })
 	_ = w.Close()

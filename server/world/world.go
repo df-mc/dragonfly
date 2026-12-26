@@ -85,6 +85,8 @@ type World struct {
 
 	viewerMu sync.Mutex
 	viewers  map[*Loader]Viewer
+
+	timeCycleMu sync.Mutex // Keeps time cycle changes and their notifications in the same order.
 }
 
 // transaction is a type that may be added to the transaction queue of a World.
@@ -136,8 +138,9 @@ func (w *World) BlockRegistry() BlockRegistry {
 type execFunc func(tx *Tx)
 
 // exec runs f on the World, bypassing the closed check that Do/DoAfter/Call
-// apply — reserved for the World's own machinery (ticking, saving, chunk
-// unload, the close transaction), which must queue work after close begins.
+// apply — reserved for the World's own machinery (ticking, chunk unload, the
+// close transaction). Except for the close transaction itself, callers must be
+// tracked by w.running so that close waits for them.
 // The returned channel closes when done; waiting on it from the owner deadlocks.
 func (w *World) exec(f execFunc) <-chan struct{} {
 	c := make(chan struct{})
@@ -208,14 +211,19 @@ func (w *World) weakExec(valid func() bool, cond *sync.Cond, f execFunc, allowCl
 // handleTransactions continuously reads transactions from the queue and runs
 // them, until the queue is closed.
 func (w *World) handleTransactions() {
+	defer w.queueing.Done()
 	for {
+		// Check this first: the select below picks at random if both are ready.
+		select {
+		case <-w.queueClosing:
+			w.failQueued()
+			return
+		default:
+		}
 		select {
 		case tx := <-w.queue:
 			tx.Run(w)
 		case <-w.queueClosing:
-			w.failQueued()
-			w.queueing.Done()
-			return
 		}
 	}
 }
@@ -833,6 +841,9 @@ func (w *World) enableTimeCycle(v bool) {
 	if w == nil {
 		return
 	}
+	w.timeCycleMu.Lock()
+	defer w.timeCycleMu.Unlock()
+
 	w.set.Lock()
 	w.set.TimeCycle = v
 	w.set.Unlock()
@@ -1303,11 +1314,8 @@ func (w *World) close() {
 	close(w.queueClosing)
 	w.queueing.Wait()
 
-	if w.set.ref.Add(-1) != 0 {
-		// Another World still uses the Provider.
-		return
-	}
-	w.conf.Log.Debug("Closing provider...")
+	w.set.ref.Add(-1)
+	w.conf.Log.Debug("Releasing provider...")
 	if err := w.conf.Provider.Close(); err != nil {
 		w.conf.Log.Error("close world provider: " + err.Error())
 	}

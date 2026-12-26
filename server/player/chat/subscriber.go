@@ -9,6 +9,9 @@ import (
 
 // Subscriber represents an entity that may subscribe to a Chat. In order to do
 // so, the Subscriber must implement methods to send messages to it.
+// A Chat sends its messages one at a time. While receiving one, a Subscriber
+// may subscribe or unsubscribe, but writing to the same Chat deadlocks. A
+// message already being sent may still arrive after unsubscribing.
 type Subscriber interface {
 	// UUID returns a unique ID for the Subscriber.
 	UUID() uuid.UUID

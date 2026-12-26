@@ -1,6 +1,7 @@
 package world
 
 import (
+	"reflect"
 	"sync"
 
 	"github.com/df-mc/dragonfly/server/block/cube"
@@ -16,8 +17,8 @@ type Provider interface {
 	io.Closer
 	// Settings loads the settings for a World and returns them.
 	Settings() *Settings
-	// SaveSettings saves the settings of a World. Other Worlds may share the
-	// Settings, so they must be locked while they are read.
+	// SaveSettings saves the settings of a World. The World does not lock the
+	// Settings, which other Worlds may share, so implementations must do so.
 	SaveSettings(*Settings)
 
 	// LoadPlayerSpawnPosition loads the player spawn point if found, otherwise an error will be returned.
@@ -62,11 +63,49 @@ func (NopProvider) LoadPlayerSpawnPosition(uuid.UUID) (cube.Pos, bool, error) {
 func (NopProvider) SavePlayerSpawnPosition(uuid.UUID, cube.Pos) error { return nil }
 func (NopProvider) Close() error                                      { return nil }
 
-// lockedProvider wraps a Provider, serialising all calls for providers that
-// are not safe for concurrent use.
+// providerUsers counts the open Worlds using each Provider.
+var (
+	providerUsersMu sync.Mutex
+	providerUsers   = make(map[Provider]int)
+)
+
+// acquireProvider registers a World as a user of p.
+func acquireProvider(p Provider) {
+	if !reflect.ValueOf(p).Comparable() {
+		return
+	}
+	providerUsersMu.Lock()
+	defer providerUsersMu.Unlock()
+	providerUsers[p]++
+}
+
+// releaseProvider removes a World as a user of p and returns whether p has no
+// users left. Providers that cannot be compared are never considered shared.
+func releaseProvider(p Provider) bool {
+	if !reflect.ValueOf(p).Comparable() {
+		return true
+	}
+	providerUsersMu.Lock()
+	defer providerUsersMu.Unlock()
+	if providerUsers[p]--; providerUsers[p] > 0 {
+		return false
+	}
+	delete(providerUsers, p)
+	return true
+}
+
+// lockedProvider wraps the Provider of a single World, serialising all calls
+// for providers that are not safe for concurrent use.
 type lockedProvider struct {
 	mu sync.Mutex
 	p  Provider
+}
+
+// newLockedProvider wraps p and registers its World as a user of p until the
+// lockedProvider is closed.
+func newLockedProvider(p Provider) *lockedProvider {
+	acquireProvider(p)
+	return &lockedProvider{p: p}
 }
 
 func (l *lockedProvider) Settings() *Settings {
@@ -105,8 +144,12 @@ func (l *lockedProvider) StoreColumn(pos ChunkPos, dim Dimension, col *chunk.Col
 	return l.p.StoreColumn(pos, dim, col)
 }
 
+// Close closes the wrapped Provider if no other World uses it.
 func (l *lockedProvider) Close() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if !releaseProvider(l.p) {
+		return nil
+	}
 	return l.p.Close()
 }

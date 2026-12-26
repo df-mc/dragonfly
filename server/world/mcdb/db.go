@@ -57,7 +57,8 @@ func (db *DB) Settings() *world.Settings {
 	return db.set
 }
 
-// SaveSettings saves the world.Settings passed to the level.dat.
+// SaveSettings saves the world.Settings passed to the level.dat. It locks the
+// Settings, so the caller must not hold their lock.
 func (db *DB) SaveSettings(s *world.Settings) {
 	db.mu.Lock()
 	defer db.mu.Unlock()

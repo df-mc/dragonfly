@@ -162,11 +162,79 @@ func TestProviderClosedByLastWorld(t *testing.T) {
 	}
 }
 
+// Sharing Settings with a World that uses another Provider must not keep a
+// Provider open.
+func TestProviderClosedWhileSettingsShared(t *testing.T) {
+	p := &closeCountProvider{NopProvider: NopProvider{Set: defaultSettings()}}
+	first, second := Config{Provider: p}.New(), Config{Provider: NopProvider{Set: p.Settings()}}.New()
+
+	_ = first.Close()
+	if n := p.closes.Load(); n != 1 {
+		t.Fatalf("provider closed %v times after its only world closed, want 1", n)
+	}
+	_ = second.Close()
+	if n := p.closes.Load(); n != 1 {
+		t.Fatalf("provider closed %v times after an unrelated world closed, want 1", n)
+	}
+}
+
+// Providers that cannot be compared must not panic and close with their World,
+// including those of a comparable type that hold a value that is not.
+func TestIncomparableProviderClosedWithWorld(t *testing.T) {
+	for name, extra := range map[string]any{"comparable": 0, "incomparable": []int{}} {
+		t.Run(name, func(t *testing.T) {
+			p := &closeCountProvider{}
+			w := Config{Provider: wrappingProvider{Provider: p, extra: extra}}.New()
+			_ = w.Close()
+			if n := p.closes.Load(); n != 1 {
+				t.Fatalf("provider closed %v times, want 1", n)
+			}
+		})
+	}
+}
+
+// Viewers must end up with the time cycle that was set last.
+func TestTimeCycleNotificationsInOrder(t *testing.T) {
+	w := Config{Synchronous: true}.New()
+	defer w.Close()
+	v := &timeCycleViewer{}
+	NewLoader(1, w, v)
+
+	var last atomic.Bool
+	stopping, started := make(chan struct{}), make(chan struct{})
+	v.f = func(cycle bool) {
+		if cycle {
+			defer close(started)
+		} else {
+			// Give StartTime the chance to overtake this notification.
+			close(stopping)
+			select {
+			case <-started:
+			case <-time.After(50 * time.Millisecond):
+			}
+		}
+		last.Store(cycle)
+	}
+	stopped := make(chan struct{})
+	go func() {
+		w.StopTime()
+		close(stopped)
+	}()
+	<-stopping
+	w.StartTime()
+	<-stopped
+
+	if last.Load() != w.TimeCycle() {
+		t.Fatalf("last time cycle sent to viewer = %v, want %v", last.Load(), w.TimeCycle())
+	}
+}
+
 // Viewers must be able to read the World's settings when notified.
 func TestStopTimeDoesNotHoldSettingsForViewers(t *testing.T) {
 	w := Config{Synchronous: true}.New()
-	defer w.Close()
-	NewLoader(1, w, timeCycleViewer{w: w})
+	v := &timeCycleViewer{}
+	NewLoader(1, w, v)
+	v.f = func(bool) { w.TimeCycle() }
 
 	done := make(chan struct{})
 	go func() {
@@ -178,6 +246,7 @@ func TestStopTimeDoesNotHoldSettingsForViewers(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("StopTime deadlocked with a viewer reading the time cycle")
 	}
+	_ = w.Close()
 }
 
 // The weather may be stopped from any goroutine, unlike the World's own random
@@ -209,12 +278,21 @@ func (p *closeCountProvider) Close() error {
 	return nil
 }
 
-type timeCycleViewer struct {
-	NopViewer
-	w *World
+type wrappingProvider struct {
+	Provider
+	extra any
 }
 
-func (v timeCycleViewer) ViewTimeCycle(bool) { v.w.TimeCycle() }
+type timeCycleViewer struct {
+	NopViewer
+	f func(cycle bool)
+}
+
+func (v *timeCycleViewer) ViewTimeCycle(cycle bool) {
+	if v.f != nil {
+		v.f(cycle)
+	}
+}
 
 type testEntityConfig struct{}
 

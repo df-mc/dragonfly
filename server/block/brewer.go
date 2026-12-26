@@ -7,6 +7,8 @@ import (
 	"github.com/df-mc/dragonfly/server/item/recipe"
 	"github.com/df-mc/dragonfly/server/world"
 	"github.com/df-mc/dragonfly/server/world/sound"
+	"maps"
+	"slices"
 	"sync"
 	"time"
 )
@@ -169,16 +171,20 @@ func (b *brewer) setFuel(fuel, maxFuel int32) {
 // tickBrewing ticks the brewer, ensuring the necessary items exist in the brewer, and then processing all inputted
 // items for the necessary duration.
 func (b *brewer) tickBrewing(block string, pos cube.Pos, tx *world.Tx) {
-	brewed, changes := b.advanceBrewing(block)
-	applySlotChanges(b.inventory, changes)
+	brewed, changes, updateViewers := b.advanceBrewing(block)
 	if brewed {
-		tx.PlaySound(pos.Vec3Centre(), sound.PotionBrewed{})
+		// Runs last, so that handlers of the sound see the new items.
+		defer tx.PlaySound(pos.Vec3Centre(), sound.PotionBrewed{})
 	}
+	// Deferred so that the inventory changes even if a viewer panics.
+	defer applySlotChanges(b.inventory, changes)
+	updateViewers()
 }
 
-// advanceBrewing advances the duration of the brewer by a tick. It returns whether brewing finished and the inventory
-// changes to apply.
-func (b *brewer) advanceBrewing(block string) (brewed bool, changes []slotChange) {
+// advanceBrewing advances the duration of the brewer by a tick. It returns whether brewing finished, the inventory
+// changes to apply and a function that shows the new duration and fuel to viewers. Both must be handled without
+// holding b.mu: viewers may call methods on the brewer.
+func (b *brewer) advanceBrewing(block string) (brewed bool, changes []slotChange, updateViewers func()) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
@@ -249,9 +255,11 @@ func (b *brewer) advanceBrewing(block string) (brewed bool, changes []slotChange
 		b.duration, b.fuelAmount, b.fuelTotal = 0, 0, 0
 	}
 
-	// Update the viewers on the new durations.
-	for v := range b.viewers {
-		v.ViewBrewingUpdate(prevDuration, b.duration, prevFuelAmount, b.fuelAmount, prevFuelTotal, b.fuelTotal)
+	viewers := slices.Collect(maps.Keys(b.viewers))
+	duration, fuelAmount, fuelTotal := b.duration, b.fuelAmount, b.fuelTotal
+	return brewed, changes, func() {
+		for _, v := range viewers {
+			v.ViewBrewingUpdate(prevDuration, duration, prevFuelAmount, fuelAmount, prevFuelTotal, fuelTotal)
+		}
 	}
-	return brewed, changes
 }

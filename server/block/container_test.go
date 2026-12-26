@@ -14,24 +14,61 @@ import (
 	"github.com/go-gl/mathgl/mgl64"
 )
 
-// TestFurnaceUnlockedAfterViewerPanic ensures a panic while ticking, which the
-// World may recover from, does not leave the furnace locked.
-func TestFurnaceUnlockedAfterViewerPanic(t *testing.T) {
-	f := block.NewFurnace(cube.North)
-	inv := f.Inventory(nil, cube.Pos{})
-	_ = inv.SetItem(0, item.NewStack(block.Sand{}, 1))
-	_ = inv.SetItem(1, item.NewStack(item.Coal{}, 1))
-	f.AddViewer(panicViewer{}, nil, cube.Pos{})
+// TestFurnaceSurvivesViewerPanic ensures a panicking viewer, which the World
+// may recover from, neither leaves the furnace locked nor its items out of sync
+// with its progress.
+func TestFurnaceSurvivesViewerPanic(t *testing.T) {
+	fail := func() { panic("viewer") }
+	for name, v := range map[string]*containerViewer{
+		"progress": {progress: fail},
+		"slots":    {slots: fail},
+	} {
+		t.Run(name, func(t *testing.T) {
+			// One tick away from finishing, with no burning fuel left.
+			f := block.Furnace{}.DecodeNBT(map[string]any{"CookTime": int16(199)}).(block.Furnace)
+			inv := f.Inventory(nil, cube.Pos{})
+			_ = inv.SetItem(0, item.NewStack(block.Sand{}, 2))
+			_ = inv.SetItem(1, item.NewStack(item.Coal{}, 2))
+			f.AddViewer(v, nil, cube.Pos{})
 
-	finishes(t, func() {
-		defer func() {
-			if recover() == nil {
-				t.Error("expected the viewer to panic")
+			finishes(t, func() {
+				defer func() {
+					if r := recover(); r != "viewer" {
+						t.Errorf("recovered %v, want the panic of the viewer", r)
+					}
+				}()
+				f.Tick(0, cube.Pos{}, nil)
+			})
+			finishes(t, func() { f.Durations() })
+
+			want := []item.Stack{item.NewStack(block.Sand{}, 1), item.NewStack(item.Coal{}, 1), item.NewStack(block.Glass{}, 1)}
+			for slot, it := range inv.Slots() {
+				if !it.Equal(want[slot]) {
+					t.Errorf("slot %v = %v, want %v", slot, it, want[slot])
+				}
 			}
-		}()
-		f.Tick(0, cube.Pos{}, nil)
-	})
-	finishes(t, func() { f.Durations() })
+		})
+	}
+}
+
+// TestViewersMayCallContainer ensures viewers may use a container that shows
+// them its progress.
+func TestViewersMayCallContainer(t *testing.T) {
+	f, stand := block.NewFurnace(cube.North), block.NewBrewingStand()
+	fv, sv := &containerViewer{}, &containerViewer{}
+	fv.progress = func() {
+		f.Durations()
+		f.RemoveViewer(fv, nil, cube.Pos{})
+	}
+	sv.progress = func() {
+		stand.Fuel()
+		stand.RemoveViewer(sv, nil, cube.Pos{})
+	}
+	f.AddViewer(fv, nil, cube.Pos{})
+	stand.AddViewer(sv, nil, cube.Pos{})
+
+	finishes(t, func() { f.Tick(0, cube.Pos{}, nil) })
+	finishes(t, func() { stand.Tick(0, cube.Pos{}, nil) })
 }
 
 // TestBrewingStandUsableInSoundHandler ensures the stand is unlocked and holds
@@ -42,7 +79,6 @@ func TestBrewingStandUsableInSoundHandler(t *testing.T) {
 		item.NewStack(item.Potion{Type: potion.Awkward()}, 1),
 	))
 	w := world.Config{Synchronous: true}.New()
-	defer w.Close()
 
 	stand := block.BrewingStand{}.DecodeNBT(map[string]any{
 		"CookTime": int16(1), "FuelAmount": int16(1), "FuelTotal": int16(20),
@@ -61,6 +97,8 @@ func TestBrewingStandUsableInSoundHandler(t *testing.T) {
 	finishes(t, func() {
 		w.Do(func(tx *world.Tx) { stand.Tick(0, cube.Pos{}, tx) })
 	})
+	// Not deferred: closing hangs as well if the stand is still locked.
+	_ = w.Close()
 	if brewed.Item() != (item.Potion{Type: potion.Awkward()}) {
 		t.Fatalf("potion in sound handler = %v, want an awkward potion", brewed)
 	}
@@ -81,11 +119,29 @@ func finishes(t *testing.T, f func()) {
 	}
 }
 
-type panicViewer struct{ world.NopViewer }
+// containerViewer calls its functions, if set, when shown progress or slots.
+type containerViewer struct {
+	world.NopViewer
+	progress, slots func()
+}
 
-func (panicViewer) ViewSlotChange(int, item.Stack) {}
+func (v *containerViewer) ViewSlotChange(int, item.Stack) {
+	if v.slots != nil {
+		v.slots()
+	}
+}
 
-func (panicViewer) ViewFurnaceUpdate(_, _, _, _, _, _ time.Duration) { panic("viewer") }
+func (v *containerViewer) ViewFurnaceUpdate(_, _, _, _, _, _ time.Duration) {
+	if v.progress != nil {
+		v.progress()
+	}
+}
+
+func (v *containerViewer) ViewBrewingUpdate(_, _ time.Duration, _, _, _, _ int32) {
+	if v.progress != nil {
+		v.progress()
+	}
+}
 
 type soundHandler struct {
 	world.NopHandler

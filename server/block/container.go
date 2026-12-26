@@ -37,9 +37,10 @@ type slotChange struct {
 	it   item.Stack
 }
 
-// applySlotChanges sets the items of all changes passed in inv.
+// applySlotChanges sets the items of all changes passed in inv, even if a viewer panics when shown one of them.
 func applySlotChanges(inv *inventory.Inventory, changes []slotChange) {
 	for _, c := range changes {
-		_ = inv.SetItem(c.slot, c.it)
+		//noinspection GoDeferInLoop
+		defer inv.SetItem(c.slot, c.it)
 	}
 }

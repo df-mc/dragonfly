@@ -5,8 +5,10 @@ import (
 	"github.com/df-mc/dragonfly/server/item"
 	"github.com/df-mc/dragonfly/server/item/inventory"
 	"github.com/df-mc/dragonfly/server/world"
+	"maps"
 	"math"
 	"math/rand/v2"
+	"slices"
 	"sync"
 	"time"
 )
@@ -176,14 +178,17 @@ func (s *smelter) setDurations(remaining, max, cook time.Duration) {
 // tickSmelting ticks the smelter, ensuring the necessary items exist in the furnace, and then processing all inputted
 // items for the necessary duration.
 func (s *smelter) tickSmelting(requirement, decrement time.Duration, lit bool, supported func(item.SmeltInfo) bool) bool {
-	lit, changes := s.advanceSmelting(requirement, decrement, lit, supported)
-	applySlotChanges(s.inventory, changes)
+	lit, changes, updateViewers := s.advanceSmelting(requirement, decrement, lit, supported)
+	// Deferred so that the inventory changes even if a viewer panics.
+	defer applySlotChanges(s.inventory, changes)
+	updateViewers()
 	return lit
 }
 
-// advanceSmelting advances the durations of the smelter by a tick. It returns whether the smelter is lit and the
-// inventory changes to apply.
-func (s *smelter) advanceSmelting(requirement, decrement time.Duration, lit bool, supported func(item.SmeltInfo) bool) (_ bool, changes []slotChange) {
+// advanceSmelting advances the durations of the smelter by a tick. It returns whether the smelter is lit, the
+// inventory changes to apply and a function that shows the new durations to viewers. Both must be handled without
+// holding s.mu: viewers may call methods on the smelter.
+func (s *smelter) advanceSmelting(requirement, decrement time.Duration, lit bool, supported func(item.SmeltInfo) bool) (_ bool, changes []slotChange, updateViewers func()) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -273,9 +278,11 @@ func (s *smelter) advanceSmelting(requirement, decrement time.Duration, lit bool
 		s.cookDuration -= decrement
 	}
 
-	// Update the viewers on the new durations.
-	for v := range s.viewers {
-		v.ViewFurnaceUpdate(prevCookDuration, s.cookDuration, prevRemainingDuration, s.remainingDuration, prevMaxDuration, s.maxDuration)
+	viewers := slices.Collect(maps.Keys(s.viewers))
+	cookDuration, remainingDuration, maxDuration := s.cookDuration, s.remainingDuration, s.maxDuration
+	return lit, changes, func() {
+		for _, v := range viewers {
+			v.ViewFurnaceUpdate(prevCookDuration, cookDuration, prevRemainingDuration, remainingDuration, prevMaxDuration, maxDuration)
+		}
 	}
-	return lit, changes
 }
