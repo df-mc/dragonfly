@@ -1775,9 +1775,13 @@ func (p *Player) UsingItem() bool {
 // returns immediately.
 // UseItemOnBlock does nothing if the block at the cube.Pos passed is of the type block.Air.
 func (p *Player) UseItemOnBlock(pos cube.Pos, face cube.Face, clickPos mgl64.Vec3) {
-	if _, ok := p.tx.Block(pos).(block.Air); ok || !p.canReach(pos.Vec3Centre()) {
-		// The client used its item on a block that does not exist server-side or one it couldn't reach. Stop trying
-		// to use the item immediately.
+	if !p.canReach(pos.Vec3Centre()) {
+		// Check this before reading the block, so that distant positions never load or generate a chunk.
+		p.resendNearbyBlocks(pos, face)
+		return
+	}
+	if _, ok := p.tx.Block(pos).(block.Air); ok {
+		// The client used its item on a block that does not exist server-side. Stop trying to use the item immediately.
 		p.resendNearbyBlocks(pos, face)
 		return
 	}
@@ -1965,8 +1969,11 @@ func (p *Player) AttackEntity(e world.Entity) bool {
 // player might be breaking before this method is called.
 func (p *Player) StartBreaking(pos cube.Pos, face cube.Face) {
 	p.AbortBreaking()
-	if _, air := p.tx.Block(pos).(block.Air); air || !p.canReach(pos.Vec3Centre()) {
-		// The block was either out of range or air, so it can't be broken by the player.
+	if !p.canReach(pos.Vec3Centre()) {
+		// Check this before reading the block, so that distant positions never load or generate a chunk.
+		return
+	}
+	if _, air := p.tx.Block(pos).(block.Air); air {
 		return
 	}
 	if _, ok := p.tx.Block(pos.Side(face)).(block.Fire); ok {
@@ -2169,13 +2176,14 @@ func (p *Player) obstructedPos(pos cube.Pos, b world.Block) (obstructed, selfOnl
 // BreakBlock makes the player break a block in the world at a position passed. If the player is unable to
 // reach the block passed, the method returns immediately.
 func (p *Player) BreakBlock(pos cube.Pos) {
+	if !p.canReach(pos.Vec3Centre()) || !p.GameMode().AllowsEditing() {
+		// Check this before reading the block, so that distant positions never load or generate a chunk.
+		p.resendNearbyBlocks(pos)
+		return
+	}
 	b := p.tx.Block(pos)
 	if _, air := b.(block.Air); air {
 		// Don't do anything if the position broken is already air.
-		return
-	}
-	if !p.canReach(pos.Vec3Centre()) || !p.GameMode().AllowsEditing() {
-		p.resendNearbyBlocks(pos)
 		return
 	}
 	if _, breakable := b.(block.Breakable); !breakable && !p.GameMode().CreativeInventory() {

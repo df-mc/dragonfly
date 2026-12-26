@@ -5,6 +5,7 @@ import (
 	"github.com/df-mc/dragonfly/server/internal/sliceutil"
 	"github.com/df-mc/dragonfly/server/world"
 	"github.com/go-gl/mathgl/mgl64"
+	"math"
 	"math/rand/v2"
 	"reflect"
 	"slices"
@@ -176,7 +177,7 @@ func (p parser) float(line *Line, v reflect.Value) error {
 		return line.UsageError()
 	}
 	value, err := strconv.ParseFloat(arg, v.Type().Bits())
-	if err != nil {
+	if err != nil || math.IsNaN(value) || math.IsInf(value, 0) {
 		return MessageNumberInvalid.F(arg)
 	}
 	v.SetFloat(value)

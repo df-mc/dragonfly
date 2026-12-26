@@ -16,10 +16,21 @@ import (
 // but also solves issues with block entities such as item frames and lecterns as of v1.19.10.
 const subChunkRequests = true
 
+const (
+	// maxPendingBlobs is the number of blobs that may be awaiting a status from the client.
+	maxPendingBlobs = 4096
+	// maxOpenChunkTransactions is the number of sub-chunk responses that may be awaiting blob statuses. Clients that
+	// send statuses stay far below this, even with a latency of several seconds.
+	maxOpenChunkTransactions = 256
+)
+
 // ViewChunk ...
 func (s *Session) ViewChunk(pos world.ChunkPos, dim world.Dimension, blockEntities map[cube.Pos]world.Block, c *chunk.Chunk) {
 	if !s.conn.ClientCacheEnabled() {
 		s.sendNetworkChunk(pos, dim, c, blockEntities)
+		return
+	}
+	if !s.verifyPendingBlobs() {
 		return
 	}
 	s.sendBlobHashes(pos, dim, c, blockEntities)
@@ -27,11 +38,21 @@ func (s *Session) ViewChunk(pos world.ChunkPos, dim world.Dimension, blockEntiti
 
 // ViewSubChunks ...
 func (s *Session) ViewSubChunks(centre world.SubChunkPos, offsets []protocol.SubChunkOffset, tx *world.Tx) {
+	if s.conn.ClientCacheEnabled() && !s.verifyPendingBlobs() {
+		return
+	}
 	r := tx.Range()
 
 	entries := make([]protocol.SubChunkEntry, 0, len(offsets))
 	transaction := make(map[uint64]struct{})
+	seen := make(map[protocol.SubChunkOffset]struct{}, len(offsets))
 	for _, offset := range offsets {
+		if _, ok := seen[offset]; ok {
+			// Encoding a sub-chunk is expensive, so only do it once per request.
+			continue
+		}
+		seen[offset] = struct{}{}
+
 		ind := int16(centre.Y()) + int16(offset[1]) - int16(r[0])>>4
 		if ind < 0 || ind > int16(r.Height()>>4) {
 			entries = append(entries, protocol.SubChunkEntry{Result: protocol.SubChunkResultIndexOutOfBounds, Offset: offset})
@@ -172,11 +193,6 @@ func (s *Session) sendBlobHashes(pos world.ChunkPos, dim world.Dimension, c *chu
 
 	s.blobMu.Lock()
 	s.openChunkTransactions = append(s.openChunkTransactions, m)
-	if l := len(s.blobs); l > 4096 {
-		s.blobMu.Unlock()
-		s.conf.Log.Error("too many blobs pending", "n", l)
-		return
-	}
 	for i := range hashes {
 		s.blobs[hashes[i]] = blobs[i]
 	}
@@ -243,16 +259,30 @@ func (s *Session) sendNetworkChunk(pos world.ChunkPos, dim world.Dimension, c *c
 	})
 }
 
-// trackBlob attempts to track the given blob. If the player has too many pending blobs, it returns false and closes the
-// connection.
+// verifyPendingBlobs checks if more blobs may be sent to the client. If the client has left too many blobs or chunk
+// transactions pending, it returns false and closes the connection.
+func (s *Session) verifyPendingBlobs() bool {
+	s.blobMu.Lock()
+	blobs, transactions := len(s.blobs), len(s.openChunkTransactions)
+	s.blobMu.Unlock()
+
+	if blobs < maxPendingBlobs && transactions < maxOpenChunkTransactions {
+		return true
+	}
+	s.conf.Log.Error("too many blobs pending", "blobs", blobs, "transactions", transactions)
+	s.CloseConnection()
+	return false
+}
+
+// trackBlob stores the given blob until the client sends its status. It returns false if the client has too many blobs
+// pending, in which case the data must be sent without a hash.
 func (s *Session) trackBlob(hash uint64, blob []byte) bool {
 	s.blobMu.Lock()
-	if l := len(s.blobs); l > 4096 {
-		s.blobMu.Unlock()
-		s.conf.Log.Error("too many blobs pending", "n", l)
+	defer s.blobMu.Unlock()
+
+	if _, ok := s.blobs[hash]; !ok && len(s.blobs) >= maxPendingBlobs {
 		return false
 	}
 	s.blobs[hash] = blob
-	s.blobMu.Unlock()
 	return true
 }

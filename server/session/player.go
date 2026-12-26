@@ -737,7 +737,9 @@ func (s *Session) uiInventoryFunc(tx *world.Tx, c Controllable) inventory.SlotFu
 				s.sendEnchantmentOptions(tx, c, pos, after)
 			}
 		}
-		s.sendInv(s.ui, protocol.WindowIDUI)
+		if !s.inTransaction.Load() {
+			s.sendInv(s.ui, protocol.WindowIDUI)
+		}
 	}
 }
 
@@ -1143,10 +1145,55 @@ func deleteDamage(st protocol.ItemStack) protocol.ItemStack {
 	return st
 }
 
+const (
+	// maxSkinImageSize is the combined size in bytes of all images in a skin. A 128x128 image takes up 64 KiB.
+	maxSkinImageSize = 4 << 20
+	// maxSkinGeometrySize is the combined size in bytes of the JSON data in a skin.
+	maxSkinGeometrySize = 1 << 20
+	// maxSkinAnimations is the number of animations in a skin. Clients generally send at most one of each type.
+	maxSkinAnimations = 16
+	// maxSkinIDSize is the size in bytes of the full ID of a skin, which is usually made up of a few UUIDs.
+	maxSkinIDSize = 512
+)
+
+// verifySkinSize returns an error if the skin is too large to be sent to all viewers of a player, or if the dimensions
+// of any of its images do not match the image's data.
+func verifySkinSize(sk protocol.Skin) error {
+	if n := len(sk.SkinGeometry) + len(sk.SkinResourcePatch); n > maxSkinGeometrySize {
+		return fmt.Errorf("skin geometry of %v bytes is too large", n)
+	}
+	if len(sk.FullID) > maxSkinIDSize {
+		return fmt.Errorf("skin ID of %v bytes is too large", len(sk.FullID))
+	}
+	if len(sk.Animations) > maxSkinAnimations {
+		return fmt.Errorf("skin has too many animations: %v", len(sk.Animations))
+	}
+	images := append([]protocol.SkinAnimation{
+		{ImageWidth: sk.SkinImageWidth, ImageHeight: sk.SkinImageHeight, ImageData: sk.SkinData},
+		{ImageWidth: sk.CapeImageWidth, ImageHeight: sk.CapeImageHeight, ImageData: sk.CapeData},
+	}, sk.Animations...)
+
+	var total int
+	for _, img := range images {
+		// Gophertunnel compares these as uint32, so dimensions that overflow would lead to huge allocations.
+		if len(img.ImageData)%4 != 0 || uint64(img.ImageWidth)*uint64(img.ImageHeight) != uint64(len(img.ImageData)/4) {
+			return fmt.Errorf("skin image of %v bytes does not match dimensions %vx%v", len(img.ImageData), img.ImageWidth, img.ImageHeight)
+		}
+		total += len(img.ImageData)
+	}
+	if total > maxSkinImageSize {
+		return fmt.Errorf("skin images of %v bytes are too large", total)
+	}
+	return nil
+}
+
 // protocolToSkin converts protocol.Skin to skin.Skin.
 func protocolToSkin(sk protocol.Skin) (s skin.Skin, err error) {
 	if sk.SkinID == "" {
 		return skin.Skin{}, fmt.Errorf("SkinID must not be an empty string")
+	}
+	if err := verifySkinSize(sk); err != nil {
+		return skin.Skin{}, err
 	}
 
 	s = skin.New(int(sk.SkinImageWidth), int(sk.SkinImageHeight))

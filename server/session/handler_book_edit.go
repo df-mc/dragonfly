@@ -5,13 +5,17 @@ import (
 	"github.com/df-mc/dragonfly/server/item"
 	"github.com/df-mc/dragonfly/server/world"
 	"github.com/sandertv/gophertunnel/minecraft/protocol/packet"
+	"unicode/utf8"
 )
+
+// maxBookTitleLength is the number of characters that may be in the title of a signed book.
+const maxBookTitleLength = 32
 
 // BookEditHandler handles the BookEdit packet.
 type BookEditHandler struct{}
 
 // Handle ...
-func (b BookEditHandler) Handle(p packet.Packet, s *Session, _ *world.Tx, _ Controllable) error {
+func (b BookEditHandler) Handle(p packet.Packet, s *Session, _ *world.Tx, c Controllable) error {
 	pk := p.(*packet.BookEdit)
 
 	it, err := s.inv.Item(int(pk.InventorySlot))
@@ -29,6 +33,12 @@ func (b BookEditHandler) Handle(p packet.Packet, s *Session, _ *world.Tx, _ Cont
 	}
 	if len(pk.Text) > 256 {
 		return fmt.Errorf("text can not be longer than 256 bytes")
+	}
+	if utf8.RuneCountInString(pk.Title) > maxBookTitleLength {
+		return fmt.Errorf("title can not be longer than %v characters", maxBookTitleLength)
+	}
+	if !utf8.ValidString(pk.Text) || !utf8.ValidString(pk.Title) {
+		return fmt.Errorf("text and title must be valid UTF-8")
 	}
 
 	slot := int(pk.InventorySlot)
@@ -68,7 +78,8 @@ func (b BookEditHandler) Handle(p packet.Packet, s *Session, _ *world.Tx, _ Cont
 		}
 		book = book.SwapPages(page, int(pk.SecondaryPageNumber))
 	case packet.BookActionSign:
-		_ = s.inv.SetItem(slot, it.WithItem(item.WrittenBook{Title: pk.Title, Author: pk.Author, Pages: book.Pages, Generation: item.OriginalGeneration()}))
+		// The client may send any author it likes, so always use the name of the player.
+		_ = s.inv.SetItem(slot, it.WithItem(item.WrittenBook{Title: pk.Title, Author: c.Name(), Pages: book.Pages, Generation: item.OriginalGeneration()}))
 		return nil
 	}
 	_ = s.inv.SetItem(slot, it.WithItem(book))

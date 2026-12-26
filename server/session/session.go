@@ -70,6 +70,9 @@ type Session struct {
 	// player is viewed.
 	joinSkin skin.Skin
 
+	lastSkinChange time.Time
+	skinResent     bool // Set if the skin was resent since lastSkinChange.
+
 	breakingPos cube.Pos
 
 	inTransaction, containerOpened atomic.Bool

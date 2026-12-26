@@ -53,6 +53,20 @@ func TestSynchronousWorldAdvanceTick(t *testing.T) {
 	}
 }
 
+// TestBlockOutOfBoundsLoadsNoChunk verifies that reading a block outside the
+// height range of a World does not load or generate the chunk.
+func TestBlockOutOfBoundsLoadsNoChunk(t *testing.T) {
+	w := Config{Synchronous: true}.New()
+	defer w.Close()
+
+	w.Do(func(tx *Tx) {
+		tx.Block(cube.Pos{0, w.Range().Max() + 1, 0})
+		if _, loaded := tx.BlockLoaded(cube.Pos{}); loaded {
+			t.Error("expected chunk to remain unloaded")
+		}
+	})
+}
+
 func TestSynchronousEntityDoCanRemoveEntity(t *testing.T) {
 	w := Config{Synchronous: true}.New()
 	defer w.Close()

@@ -7,8 +7,11 @@ import (
 	"github.com/df-mc/dragonfly/server/item"
 	"github.com/df-mc/dragonfly/server/item/inventory"
 	"github.com/df-mc/dragonfly/server/world"
+	"github.com/go-gl/mathgl/mgl32"
+	"github.com/go-gl/mathgl/mgl64"
 	"github.com/sandertv/gophertunnel/minecraft/protocol"
 	"github.com/sandertv/gophertunnel/minecraft/protocol/packet"
+	"math"
 )
 
 // InventoryTransactionHandler handles the InventoryTransaction packet.
@@ -207,13 +210,33 @@ func (h *InventoryTransactionHandler) handleUseItemTransaction(data *protocol.Us
 	case protocol.UseItemActionBreakBlock:
 		c.BreakBlock(pos)
 	case protocol.UseItemActionClickBlock:
-		c.UseItemOnBlock(pos, cube.Face(data.BlockFace), vec32To64(data.ClickedPosition))
+		clickPos, ok := parseClickedPosition(data.ClickedPosition)
+		if !ok {
+			s.conf.Log.Debug("process packet: InventoryTransaction: clicked position is not finite", "pos", fmt.Sprint(data.ClickedPosition))
+			return nil
+		}
+		c.UseItemOnBlock(pos, cube.Face(data.BlockFace), clickPos)
 	case protocol.UseItemActionClickAir:
 		c.UseItem()
 	default:
 		return fmt.Errorf("unhandled UseItem ActionType %v", data.ActionType)
 	}
 	return nil
+}
+
+// parseClickedPosition converts a clicked position, relative to the block clicked, to a mgl64.Vec3 with values in the
+// range 0-1. It returns false if any of the values are NaN or infinite.
+func parseClickedPosition(pos mgl32.Vec3) (mgl64.Vec3, bool) {
+	clickPos := vec32To64(pos)
+	for i, v := range clickPos {
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return mgl64.Vec3{}, false
+		}
+		// Positions outside the block are normal: While building a row, they stay relative to the first block clicked,
+		// and some blocks, such as open shulker boxes, are larger than one block.
+		clickPos[i] = mgl64.Clamp(v, 0, 1)
+	}
+	return clickPos, true
 }
 
 // handleReleaseItemTransaction ...

@@ -93,6 +93,9 @@ func (h PlayerAuthInputHandler) handleActions(pk *packet.PlayerAuthInput, s *Ses
 		if !ok {
 			return fmt.Errorf("item stack request flag set without item stack request")
 		}
+		if err := verifyStackRequests(request); err != nil {
+			return err
+		}
 		s.inTransaction.Store(true)
 		defer s.inTransaction.Store(false)
 
