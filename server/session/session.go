@@ -671,14 +671,16 @@ func (s *Session) writePacket(pk packet.Packet) {
 // sendPacket sends a packet queued by writePacket to the connection.
 func (s *Session) sendPacket(pk packet.Packet) {
 	if m, ok := pk.(*encodedMovement); ok {
-		_, _ = s.rawConn.Write(m.buf.Bytes())
+		_, _ = s.rawConn.Write(m.raw)
 		return
 	}
 	_ = s.conn.WritePacket(pk)
 }
 
 // rawConn returns conn as an io.Writer if packets encoded using the latest protocol may be written to it directly, or
-// nil otherwise. Types embedding a *minecraft.Conn are excluded, because they may override WritePacket.
+// nil otherwise. Types embedding a *minecraft.Conn are excluded, because they may override WritePacket. Note that
+// (*minecraft.Conn).Write bypasses minecraft.ListenConfig.PacketFunc; listeners needing PacketFunc on movement packets
+// should wrap the *minecraft.Conn.
 func rawConn(conn Conn) io.Writer {
 	if c, ok := conn.(*minecraft.Conn); ok && c.Proto() == minecraft.DefaultProtocol {
 		return c
