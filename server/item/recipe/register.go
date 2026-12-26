@@ -1,6 +1,7 @@
 package recipe
 
 import (
+	"github.com/df-mc/dragonfly/server/internal/iteminternal"
 	"github.com/df-mc/dragonfly/server/internal/sliceutil"
 	"github.com/df-mc/dragonfly/server/item"
 	"github.com/df-mc/dragonfly/server/world"
@@ -34,6 +35,7 @@ func DynamicRecipes() []DynamicRecipe {
 // Register registers a new recipe.
 func Register(recipe Recipe) {
 	recipes = append(recipes, recipe)
+	iteminternal.CatalogueRevision.Add(1)
 
 	_, ok := recipe.(PotionContainerChange)
 	p, okTwo := recipe.(Potion)

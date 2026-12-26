@@ -84,6 +84,8 @@ type Session struct {
 
 	lastChunkPos world.ChunkPos
 
+	// recipes holds the recipes sent to the client by their network ID. It is shared between sessions and must not be
+	// modified.
 	recipes map[uint32]recipe.Recipe
 
 	blobMu                sync.Mutex
@@ -140,7 +142,7 @@ type Conn interface {
 	// exceeded or if the Conn was closed while awaiting a packet.
 	ReadPacket() (pk packet.Packet, err error)
 	// WritePacket writes a packet.Packet to the Conn. An error is returned if the Conn was closed before sending the
-	// packet.
+	// packet. Packets may be shared between connections, so WritePacket must not modify the packet passed.
 	WritePacket(pk packet.Packet) error
 	// StartGameContext starts the game for the Conn with a context to cancel it.
 	StartGameContext(ctx context.Context, data minecraft.GameData) error
@@ -172,6 +174,10 @@ type Config struct {
 	// List tracks active sessions that share a player list and entity lookup
 	// table. If nil, a package-level default list is used.
 	List *List
+
+	// Catalogue caches the recipes and creative inventory sent to the client.
+	// If nil, they are encoded again for every Session.
+	Catalogue *Catalogue
 
 	// HandleStop is called once when the Session is closed. The transaction is
 	// nil if the Controllable could not be restored to any world, such as when
@@ -214,7 +220,6 @@ func (conf Config) New(conn Conn) *Session {
 		conn:                   conn,
 		currentEntityRuntimeID: 1,
 		heldSlot:               new(uint32),
-		recipes:                make(map[uint32]recipe.Recipe),
 		conf:                   conf,
 		hudUpdates:             make(map[hud.Element]bool),
 		hiddenHud:              make(map[hud.Element]struct{}),
@@ -238,9 +243,10 @@ func (conf Config) New(conn Conn) *Session {
 
 	s.registerHandlers()
 	s.sendBiomes()
-	groups, items := creativeContent(s.br)
-	s.writePacket(&packet.CreativeContent{Groups: groups, Items: items})
-	s.sendRecipes()
+	catalogue := conf.Catalogue.load(s.br)
+	s.recipes = catalogue.recipes
+	s.writePacket(catalogue.creative)
+	s.writePacket(catalogue.crafting)
 	s.sendArmourTrimData()
 	s.SendSpeed(0.1)
 	go func() {

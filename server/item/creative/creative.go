@@ -4,6 +4,7 @@ import (
 	_ "embed"
 	"fmt"
 
+	"github.com/df-mc/dragonfly/server/internal/iteminternal"
 	"github.com/df-mc/dragonfly/server/internal/nbtconv"
 	// The following four imports are essential for this package: They make sure this package is loaded after
 	// all these imports. This ensures that all blocks and items are registered before the creative items are
@@ -47,6 +48,7 @@ func Groups() []Group {
 // be referenced using its name when calling RegisterItem.
 func RegisterGroup(group Group) {
 	creativeGroups = append(creativeGroups, group)
+	iteminternal.CatalogueRevision.Add(1)
 }
 
 // Items returns a list with all items that have been registered as a creative item. These items will
@@ -58,6 +60,7 @@ func Items() []Item {
 // RegisterItem registers an item as a creative item, exposing it in the creative inventory.
 func RegisterItem(item Item) {
 	creativeItemStacks = append(creativeItemStacks, item)
+	iteminternal.CatalogueRevision.Add(1)
 }
 
 var (

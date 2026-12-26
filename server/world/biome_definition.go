@@ -3,6 +3,7 @@ package world
 import (
 	"encoding/binary"
 	"slices"
+	"sync/atomic"
 
 	"github.com/sandertv/gophertunnel/minecraft/protocol"
 )
@@ -10,7 +11,15 @@ import (
 var (
 	// maxVanillaBiomeID is the highest ID used by vanilla biomes.
 	maxVanillaBiomeID int
+	// biomeDefinitions holds the encoded biomes, or nil if a biome was registered since they were last encoded.
+	biomeDefinitions atomic.Pointer[biomeDefinitionList]
 )
+
+// biomeDefinitionList holds the values returned by BiomeDefinitions.
+type biomeDefinitionList struct {
+	definitions []protocol.BiomeDefinition
+	strings     []string
+}
 
 // finaliseBiomeRegistry is called after all vanilla biomes have been registered.
 // It sets maxVanillaBiomeID to the highest ID found among them.
@@ -26,8 +35,19 @@ func finaliseBiomeRegistry() {
 	}
 }
 
-// BiomeDefinitions returns the list of biome definitions along with the associated StringList.
+// BiomeDefinitions returns the list of biome definitions along with the associated StringList. The slices returned
+// are shared between calls and must not be modified.
 func BiomeDefinitions() ([]protocol.BiomeDefinition, []string) {
+	list := biomeDefinitions.Load()
+	if list == nil {
+		list = encodeBiomeDefinitions()
+		biomeDefinitions.Store(list)
+	}
+	return list.definitions, list.strings
+}
+
+// encodeBiomeDefinitions encodes all registered biomes.
+func encodeBiomeDefinitions() *biomeDefinitionList {
 	var (
 		internedStrings     []string
 		internedStringIndex = make(map[string]int)
@@ -88,5 +108,5 @@ func BiomeDefinitions() ([]protocol.BiomeDefinition, []string) {
 		encodedBiomes = append(encodedBiomes, def)
 	}
 
-	return encodedBiomes, internedStrings
+	return &biomeDefinitionList{definitions: encodedBiomes, strings: internedStrings}
 }

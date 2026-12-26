@@ -37,6 +37,7 @@ func RegisterBiome(b Biome) {
 	}
 	biomes[id] = b
 	biomeByName[b.String()] = b
+	biomeDefinitions.Store(nil)
 }
 
 // BiomeByID looks up a biome by the ID and returns it if found.

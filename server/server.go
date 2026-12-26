@@ -40,8 +40,9 @@ import (
 // Server implements a Dragonfly server. It runs the main server loop and
 // handles the connections of players trying to join the server.
 type Server struct {
-	conf     Config
-	sessions *session.List
+	conf      Config
+	sessions  *session.List
+	catalogue session.Catalogue
 
 	once    sync.Once
 	started atomic.Pointer[time.Time]
@@ -50,6 +51,7 @@ type Server struct {
 
 	customBlocks     []protocol.BlockEntry
 	customItems      []protocol.ItemEntry
+	itemEntries      []protocol.ItemEntry
 	customDimensions []protocol.DimensionDefinition
 
 	listeners []Listener
@@ -391,6 +393,7 @@ func (srv *Server) listen(l Listener) {
 func (srv *Server) startListening() {
 	srv.makeBlockEntries()
 	srv.makeItemComponents()
+	srv.makeItemEntries()
 	srv.makeDimensionData()
 
 	srv.wg.Add(len(srv.listeners))
@@ -441,6 +444,22 @@ func (srv *Server) makeItemComponents() {
 			Data:           iteminternal.Components(it),
 		}
 	}
+}
+
+// makeItemEntries initialises the server's list of all vanilla and custom item
+// entries sent to joining players. It must be called after makeItemComponents.
+func (srv *Server) makeItemEntries() {
+	srv.itemEntries = make([]protocol.ItemEntry, 0, len(vanillaItems)+len(srv.customItems))
+	for name, e := range vanillaItems {
+		srv.itemEntries = append(srv.itemEntries, protocol.ItemEntry{
+			Name:           name,
+			RuntimeID:      int16(e.RuntimeID),
+			ComponentBased: e.ComponentBased,
+			Version:        e.Version,
+			Data:           e.Data,
+		})
+	}
+	srv.itemEntries = append(srv.itemEntries, srv.customItems...)
 }
 
 // makeDimensionData initialises the server's custom dimensions list.
@@ -525,7 +544,7 @@ func (srv *Server) defaultGameData() minecraft.GameData {
 		PlayerPermissions: packet.PermissionLevelMember,
 		PlayerPosition:    vec64To32(srv.world.Spawn().Vec3Centre().Add(mgl64.Vec3{0, 1.62})),
 
-		Items:        srv.itemEntries(),
+		Items:        srv.itemEntries,
 		CustomBlocks: srv.customBlocks,
 		GameRules: []protocol.GameRule{
 			{Name: "naturalregeneration", Value: false},
@@ -590,6 +609,7 @@ func (srv *Server) createPlayer(id uuid.UUID, conn session.Conn, conf player.Con
 		QuitMessage:    srv.conf.QuitMessage,
 		Chat:           srv.conf.Chat,
 		List:           srv.sessions,
+		Catalogue:      &srv.catalogue,
 		HandleStop:     srv.handleSessionClose,
 		BlockRegistry:  w.BlockRegistry(),
 	}.New(conn)
@@ -681,24 +701,6 @@ func (srv *Server) parseSkin(data login.ClientData) skin.Skin {
 // vec64To32 converts a mgl64.Vec3 to a mgl32.Vec3.
 func vec64To32(vec3 mgl64.Vec3) mgl32.Vec3 {
 	return mgl32.Vec3{float32(vec3[0]), float32(vec3[1]), float32(vec3[2])}
-}
-
-// itemEntries loads a list of all custom item entries of the server, ready to
-// be sent in the StartGame packet.
-func (srv *Server) itemEntries() []protocol.ItemEntry {
-	entries := make([]protocol.ItemEntry, 0, len(vanillaItems))
-
-	for name, e := range vanillaItems {
-		entries = append(entries, protocol.ItemEntry{
-			Name:           name,
-			RuntimeID:      int16(e.RuntimeID),
-			ComponentBased: e.ComponentBased,
-			Version:        e.Version,
-			Data:           e.Data,
-		})
-	}
-	entries = append(entries, srv.customItems...)
-	return entries
 }
 
 var (
