@@ -9,9 +9,9 @@ import (
 // are solid.
 type Leaves struct{}
 
-// BBox returns a physics.BBox that spans a full block.
+// BBox returns a physics.BBox that spans a full block. The slice returned must not be modified.
 func (Leaves) BBox(cube.Pos, world.BlockSource) []cube.BBox {
-	return []cube.BBox{full}
+	return fullBBoxes
 }
 
 // FaceSolid always returns false.

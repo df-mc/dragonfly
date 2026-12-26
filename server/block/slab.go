@@ -139,9 +139,25 @@ func (s Slab) BreakInfo() BreakInfo {
 	}).withBlastResistance(blastResistance)
 }
 
+// All models that a Slab may have. Converting a model.Slab to a world.BlockModel allocates, so this is only done once.
+var (
+	bottomSlabModel       world.BlockModel = model.Slab{}
+	topSlabModel          world.BlockModel = model.Slab{Top: true}
+	doubleBottomSlabModel world.BlockModel = model.Slab{Double: true}
+	doubleTopSlabModel    world.BlockModel = model.Slab{Double: true, Top: true}
+)
+
 // Model ...
 func (s Slab) Model() world.BlockModel {
-	return model.Slab{Double: s.Double, Top: s.Top}
+	switch {
+	case s.Double && s.Top:
+		return doubleTopSlabModel
+	case s.Double:
+		return doubleBottomSlabModel
+	case s.Top:
+		return topSlabModel
+	}
+	return bottomSlabModel
 }
 
 // EncodeItem ...
