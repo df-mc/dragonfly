@@ -289,6 +289,13 @@ func (tx *Tx) EntitiesWithin(box cube.BBox) iter.Seq[Entity] {
 	return tx.World().entitiesWithin(tx, box)
 }
 
+// EntityHandlesWithin returns an iterator that yields the EntityHandle of all
+// entities contained within the cube.BBox passed. Unlike EntitiesWithin, it
+// does not open the entities, so that they may be filtered by type first.
+func (tx *Tx) EntityHandlesWithin(box cube.BBox) iter.Seq[*EntityHandle] {
+	return tx.entityHandlesWithin(box)
+}
+
 // Entities returns an iterator that yields all entities in the World.
 func (tx *Tx) Entities() iter.Seq[Entity] {
 	return tx.World().allEntities(tx)
