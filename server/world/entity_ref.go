@@ -22,7 +22,7 @@ func (r EntityRef[T]) Handle() *EntityHandle { return r.h }
 // but hands f the entity as T. If the entity is no longer a T when the task
 // runs, the task fails with ErrEntityType.
 func (r EntityRef[T]) Do(f func(tx *Tx, e T)) *Task {
-	return r.h.schedule(typed(f))
+	return r.h.schedule(typed(f), false)
 }
 
 // DoAfter schedules f on the entity's world owner after delay, typed like Do.
@@ -54,6 +54,9 @@ func CallRef[T any, E Entity](ctx context.Context, ref EntityRef[E], f func(tx *
 		return zero, err
 	}
 	var result T
+	// Only a separate goroutine can be left behind in a queued transaction when
+	// ctx is cancelled, so the call is only made inline if ctx never is.
+	inline := ctx.Done() == nil
 	task := ref.h.schedule(func(tx *Tx, e Entity) error {
 		v, err := assertEntity[E](e)
 		if err != nil {
@@ -62,7 +65,7 @@ func CallRef[T any, E Entity](ctx context.Context, ref EntityRef[E], f func(tx *
 		var callErr error
 		result, callErr = f(tx, v)
 		return callErr
-	})
+	}, inline)
 	return awaitTask(ctx, task, &result)
 }
 
