@@ -921,7 +921,7 @@ func (w *World) removeEntityFromViewLayers(e Entity) {
 // the cube.BBox passed.
 func (w *World) entitiesWithin(tx *Tx, box cube.BBox) iter.Seq[Entity] {
 	return func(yield func(Entity) bool) {
-		for handle := range w.entityHandlesWithin(box) {
+		for handle := range tx.entityHandlesWithin(box) {
 			if ent, ok := handle.Entity(tx); ok && !yield(ent) {
 				return
 			}
@@ -931,8 +931,9 @@ func (w *World) entitiesWithin(tx *Tx, box cube.BBox) iter.Seq[Entity] {
 
 // entityHandlesWithin returns an iterator that yields the handles of all
 // entities contained within the cube.BBox passed, without opening them.
-func (w *World) entityHandlesWithin(box cube.BBox) iter.Seq[*EntityHandle] {
+func (tx *Tx) entityHandlesWithin(box cube.BBox) iter.Seq[*EntityHandle] {
 	return func(yield func(*EntityHandle) bool) {
+		w := tx.World()
 		minPos, maxPos := chunkPosFromVec3(box.Min()), chunkPosFromVec3(box.Max())
 
 		for x := minPos[0]; x <= maxPos[0]; x++ {
@@ -943,7 +944,9 @@ func (w *World) entityHandlesWithin(box cube.BBox) iter.Seq[*EntityHandle] {
 					continue
 				}
 				for _, handle := range slices.Clone(c.Entities) {
-					if box.Vec3Within(handle.data.Pos) && !yield(handle) {
+					// An entity removed while iterating may already be used by
+					// another World, so its data may not be read.
+					if _, ok := w.entities[handle]; ok && box.Vec3Within(handle.data.Pos) && !yield(handle) {
 						return
 					}
 				}
@@ -1213,34 +1216,48 @@ func (w *World) save(f func(*Tx)) execFunc {
 
 // saveChunks saves all loaded chunks that were modified.
 func (w *World) saveChunks(*Tx) {
-	scheduled, saved := w.scheduledUpdates.fromChunk, 0
+	var scheduled map[ChunkPos][]scheduledTick
+	if len(w.scheduledUpdates.ticks) > 0 {
+		scheduled = w.scheduledUpdates.fromChunks(w.chunkPositions(func(c *Column) bool { return c.modified }))
+	}
 	for pos, c := range w.chunks {
-		if !c.modified {
-			continue
+		if c.modified {
+			w.saveChunk(pos, c, scheduled[pos])
 		}
-		if saved++; saved == 2 {
-			// Group updates once rather than searching all of them for every chunk.
-			grouped := w.scheduledUpdates.byChunk()
-			scheduled = func(pos ChunkPos) []scheduledTick { return grouped[pos] }
-		}
-		w.saveChunk(pos, c, scheduled)
 	}
 }
 
-// closeChunks saves and closes all loaded chunks.
-func (w *World) closeChunks(tx *Tx) {
+// chunkPositions returns the positions of all loaded chunks for which f returns
+// true.
+func (w *World) chunkPositions(f func(c *Column) bool) []ChunkPos {
+	var positions []ChunkPos
 	for pos, c := range w.chunks {
-		w.closeChunk(tx, pos, c)
+		if f(c) {
+			positions = append(positions, pos)
+		}
+	}
+	return positions
+}
+
+// saveChunk saves a chunk, its entities and the scheduled updates passed to
+// disk after compacting the chunk.
+func (w *World) saveChunk(pos ChunkPos, c *Column, scheduled []scheduledTick) {
+	c.Compact()
+	if err := w.conf.Provider.StoreColumn(pos, w.conf.Dim, w.columnTo(c, scheduled)); err != nil {
+		w.conf.Log.Error("save chunk: "+err.Error(), "X", pos[0], "Z", pos[1])
 	}
 }
 
-// saveChunk saves a chunk and its entities to disk after compacting the chunk.
-// The scheduled updates of the chunk are obtained by calling scheduled.
-func (w *World) saveChunk(pos ChunkPos, c *Column, scheduled func(ChunkPos) []scheduledTick) {
-	if !w.conf.ReadOnly && c.modified {
-		c.Compact()
-		if err := w.conf.Provider.StoreColumn(pos, w.conf.Dim, w.columnTo(c, scheduled(pos))); err != nil {
-			w.conf.Log.Error("save chunk: "+err.Error(), "X", pos[0], "Z", pos[1])
+// closeChunks saves and closes all loaded chunks for which f returns true.
+func (w *World) closeChunks(tx *Tx, f func(c *Column) bool) {
+	w.scheduledUpdates.detachChunks(w.chunkPositions(f))
+	defer w.scheduledUpdates.attachChunks()
+
+	// Closing entities may change which chunks are loaded and viewed, so f is
+	// called again for the current state of every chunk.
+	for pos, c := range w.chunks {
+		if f(c) {
+			w.closeChunk(tx, pos, c)
 		}
 	}
 }
@@ -1249,7 +1266,9 @@ func (w *World) saveChunk(pos ChunkPos, c *Column, scheduled func(ChunkPos) []sc
 // Afterwards, scheduled updates from that chunk are removed and all entities
 // in it are closed.
 func (w *World) closeChunk(tx *Tx, pos ChunkPos, c *Column) {
-	w.saveChunk(pos, c, w.scheduledUpdates.fromChunk)
+	if !w.conf.ReadOnly && c.modified {
+		w.saveChunk(pos, c, w.scheduledUpdates.fromChunk(pos))
+	}
 	w.scheduledUpdates.removeChunk(pos)
 	w.redstone.removeChunk(pos)
 	// Note: We close c.Entities here because some entities may remove
@@ -1288,7 +1307,9 @@ func (w *World) close() {
 		tx.runDeferred()
 		w.Handle(NopHandler{})
 
-		w.save(w.closeChunks)(tx)
+		w.save(func(tx *Tx) {
+			w.closeChunks(tx, func(*Column) bool { return true })
+		})(tx)
 	})
 	w.scheduleMu.Lock()
 	w.closeAcceptingEntityTasks.Store(false)
@@ -1579,11 +1600,7 @@ func (w *World) autoSave() {
 
 // closeUnusedChunk closes all chunks currently not in use by any viewer.
 func (w *World) closeUnusedChunks(tx *Tx) {
-	for pos, c := range w.chunks {
-		if len(c.viewers) == 0 {
-			w.closeChunk(tx, pos, c)
-		}
-	}
+	w.closeChunks(tx, func(c *Column) bool { return len(c.viewers) == 0 })
 }
 
 // Column represents the data of a chunk including the (block) entities and

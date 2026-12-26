@@ -283,7 +283,8 @@ func (g *randUint4) uint4(r *rand.Rand) uint8 {
 // block updates are both position and block type specific.
 type scheduledTickQueue struct {
 	ticks         scheduledTickHeap
-	due           []scheduledTick // Ticks currently being processed by tick.
+	due           []scheduledTick              // Ticks currently being processed by tick.
+	detached      map[ChunkPos][]scheduledTick // Ticks held outside of the heap by detachChunks.
 	furthestTicks map[scheduledTickIndex]int64
 	currentTick   int64
 	nextOrder     uint64
@@ -413,6 +414,12 @@ func (queue *scheduledTickQueue) schedule(br BlockRegistry, pos cube.Pos, b Bloc
 func (queue *scheduledTickQueue) push(t scheduledTick) {
 	t.order = queue.nextOrder
 	queue.nextOrder++
+
+	pos := chunkPosFromBlockPos(t.pos)
+	if ticks, ok := queue.detached[pos]; ok {
+		queue.detached[pos] = append(ticks, t)
+		return
+	}
 	queue.ticks.push(t)
 }
 
@@ -426,7 +433,7 @@ func (queue *scheduledTickQueue) retarget(br BlockRegistry, pos cube.Pos, from, 
 	}
 	index := scheduledTickIndex{pos: pos, hash: br.BlockHash(to)}
 	// Loading a chunk while processing ticks may retarget those still due.
-	for _, ticks := range [][]scheduledTick{queue.ticks, queue.due} {
+	for _, ticks := range [][]scheduledTick{queue.ticks, queue.due, queue.detached[chunkPosFromBlockPos(pos)]} {
 		for i, t := range ticks {
 			if t.pos == pos && t.bhash == old.hash {
 				ticks[i].b, ticks[i].bhash = to, index.hash
@@ -440,6 +447,9 @@ func (queue *scheduledTickQueue) retarget(br BlockRegistry, pos cube.Pos, from, 
 // fromChunk returns all scheduled ticks positioned within a ChunkPos, in the
 // order in which they were scheduled.
 func (queue *scheduledTickQueue) fromChunk(pos ChunkPos) []scheduledTick {
+	if ticks, ok := queue.detached[pos]; ok {
+		return ticks
+	}
 	var m []scheduledTick
 	for _, t := range queue.ticks {
 		if pos == chunkPosFromBlockPos(t.pos) {
@@ -450,16 +460,24 @@ func (queue *scheduledTickQueue) fromChunk(pos ChunkPos) []scheduledTick {
 	return m
 }
 
-// byChunk returns the result of fromChunk for every ChunkPos with scheduled
-// ticks.
-func (queue *scheduledTickQueue) byChunk() map[ChunkPos][]scheduledTick {
-	if len(queue.ticks) == 0 {
+// fromChunks returns the result of fromChunk for every ChunkPos passed, while
+// searching the queue only once.
+func (queue *scheduledTickQueue) fromChunks(positions []ChunkPos) map[ChunkPos][]scheduledTick {
+	if len(queue.ticks) == 0 || len(positions) == 0 {
 		return nil
 	}
-	m := make(map[ChunkPos][]scheduledTick)
+	if len(positions) == 1 {
+		return map[ChunkPos][]scheduledTick{positions[0]: queue.fromChunk(positions[0])}
+	}
+	m := make(map[ChunkPos][]scheduledTick, len(positions))
+	for _, pos := range positions {
+		m[pos] = nil
+	}
 	for _, t := range queue.ticks {
 		pos := chunkPosFromBlockPos(t.pos)
-		m[pos] = append(m[pos], t)
+		if ticks, ok := m[pos]; ok {
+			m[pos] = append(ticks, t)
+		}
 	}
 	for _, ticks := range m {
 		sortScheduledTicks(ticks)
@@ -476,14 +494,55 @@ func sortScheduledTicks(ticks []scheduledTick) {
 
 // removeChunk removes all scheduled ticks positioned within a ChunkPos.
 func (queue *scheduledTickQueue) removeChunk(pos ChunkPos) {
-	queue.ticks = slices.DeleteFunc(queue.ticks, func(t scheduledTick) bool {
+	if ticks, ok := queue.detached[pos]; ok {
+		for _, t := range ticks {
+			delete(queue.furthestTicks, scheduledTickIndex{pos: t.pos, hash: t.bhash})
+		}
+		delete(queue.detached, pos)
+		return
+	}
+	queue.deleteFunc(func(t scheduledTick) bool {
 		if chunkPosFromBlockPos(t.pos) != pos {
 			return false
 		}
 		delete(queue.furthestTicks, scheduledTickIndex{pos: t.pos, hash: t.bhash})
 		return true
 	})
-	queue.ticks.init()
+}
+
+// deleteFunc deletes all scheduled ticks from the heap for which f returns
+// true.
+func (queue *scheduledTickQueue) deleteFunc(f func(t scheduledTick) bool) {
+	n := len(queue.ticks)
+	if queue.ticks = slices.DeleteFunc(queue.ticks, f); len(queue.ticks) != n {
+		queue.ticks.init()
+	}
+}
+
+// detachChunks moves the scheduled ticks of the chunks passed out of the heap,
+// so that removing these chunks one by one does not search it every time. The
+// ticks otherwise remain part of the queue. attachChunks must be called before
+// the queue is next ticked.
+func (queue *scheduledTickQueue) detachChunks(positions []ChunkPos) {
+	if len(positions) < 2 {
+		return
+	}
+	queue.detached = queue.fromChunks(positions)
+	queue.deleteFunc(func(t scheduledTick) bool {
+		_, ok := queue.detached[chunkPosFromBlockPos(t.pos)]
+		return ok
+	})
+}
+
+// attachChunks moves scheduled ticks of detached chunks that were not removed
+// back to the heap.
+func (queue *scheduledTickQueue) attachChunks() {
+	for _, ticks := range queue.detached {
+		for _, t := range ticks {
+			queue.ticks.push(t)
+		}
+	}
+	queue.detached = nil
 }
 
 // add adds a slice of scheduled ticks to the queue. It assumes no duplicate

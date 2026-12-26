@@ -150,34 +150,72 @@ func TestSynchronousAdvanceTickTicksViewerlessBlockEntities(t *testing.T) {
 	}
 }
 
-// TestWorldSaveScheduledUpdates verifies that saving chunks together stores the same scheduled updates, in the same
-// order, as closing them one by one.
+// TestWorldSaveScheduledUpdates verifies that saving and closing chunks stores their scheduled updates in the order in
+// which they were scheduled.
 func TestWorldSaveScheduledUpdates(t *testing.T) {
 	provider := columnProvider{columns: make(map[ChunkPos]*chunk.Column)}
 	w := Config{Synchronous: true, Provider: provider, Blocks: scheduledTickTestRegistry()}.New()
-	runWorld(w, func(tx *Tx) {
-		for i, delay := range []time.Duration{6, 5, 4, 3, 2, 1} {
-			pos := cube.Pos{(i % 2) * 16, 64, i}
+	<-w.exec(func(tx *Tx) {
+		for i := range 9 {
+			pos := cube.Pos{(i % 3) * 16, 64, i}
 			tx.SetBlock(pos, scheduledTickTestBlock{}, nil)
-			tx.ScheduleBlockUpdate(pos, scheduledTickTestBlock{}, delay*time.Second/20)
+			tx.ScheduleBlockUpdate(pos, scheduledTickTestBlock{}, time.Duration(9-i)*time.Second/20)
 		}
+		tx.chunk(ChunkPos{3, 0}) // Not modified, so it should not be saved.
 	})
 	w.Save()
 	saved := maps.Clone(provider.columns)
 	clear(provider.columns)
 	_ = w.Close()
 
-	for pos, want := range map[ChunkPos][]int64{{0, 0}: {6, 4, 2}, {1, 0}: {5, 3, 1}} {
-		for name, columns := range map[string]map[ChunkPos]*chunk.Column{"Save": saved, "Close": provider.columns} {
-			var got []int64
-			for _, update := range columns[pos].ScheduledBlocks {
-				got = append(got, update.Tick-columns[pos].Tick)
-			}
-			if !slices.Equal(got, want) {
-				t.Errorf("%s stored updates %v for chunk %v, want %v", name, got, pos, want)
-			}
+	if len(saved) != 3 || len(provider.columns) != 3 {
+		t.Errorf("Save stored %d chunks and Close stored %d, want 3", len(saved), len(provider.columns))
+	}
+	for pos, want := range map[ChunkPos][]int64{{0, 0}: {9, 6, 3}, {1, 0}: {8, 5, 2}, {2, 0}: {7, 4, 1}} {
+		if got := savedTicks(saved[pos]); !slices.Equal(got, want) {
+			t.Errorf("Save stored updates %v for chunk %v, want %v", got, pos, want)
+		}
+		if got := savedTicks(provider.columns[pos]); !slices.Equal(got, want) {
+			t.Errorf("Close stored updates %v for chunk %v, want %v", got, pos, want)
 		}
 	}
+}
+
+// TestWorldCloseEntitySchedulesUpdate verifies that updates scheduled by an entity being closed are stored with chunks
+// that are yet to be closed, unless a later update already exists, and that chunks with viewers are not closed.
+func TestWorldCloseEntitySchedulesUpdate(t *testing.T) {
+	provider := columnProvider{columns: make(map[ChunkPos]*chunk.Column)}
+	w := Config{Synchronous: true, Provider: provider, Blocks: scheduledTickTestRegistry()}.New()
+	defer w.Close()
+
+	<-w.exec(func(tx *Tx) {
+		for x := range 2 {
+			tx.ScheduleBlockUpdate(cube.Pos{x * 16, 64}, scheduledTickTestBlock{}, time.Second/4)
+			other := cube.Pos{(1 - x) * 16, 64}
+			tx.AddEntity(EntitySpawnOpts{Position: mgl64.Vec3{float64(x * 16), 64}}.New(closeFuncType{f: func() {
+				tx.ScheduleBlockUpdate(other, scheduledTickTestBlock{}, time.Second/10)
+				tx.ScheduleBlockUpdate(other, scheduledTickTestBlock{}, time.Second/2)
+			}}, testEntityConfig{}))
+		}
+		tx.chunk(ChunkPos{2, 0}).viewers = make([]Viewer, 1)
+		w.closeUnusedChunks(tx)
+	})
+	if _, ok := w.chunks[ChunkPos{2, 0}]; !ok || len(w.chunks) != 1 {
+		t.Errorf("%d chunks left after closing unused chunks, want only the chunk with a viewer", len(w.chunks))
+	}
+	got := [][]int64{savedTicks(provider.columns[ChunkPos{0, 0}]), savedTicks(provider.columns[ChunkPos{1, 0}])}
+	slices.SortFunc(got, slices.Compare)
+	if want := [][]int64{{5}, {5, 10}}; !slices.EqualFunc(got, want, slices.Equal) {
+		t.Errorf("updates stored for the chunks = %v, want %v", got, want)
+	}
+}
+
+// savedTicks returns the ticks left until every scheduled update stored in a column.
+func savedTicks(col *chunk.Column) (ticks []int64) {
+	for _, update := range col.ScheduledBlocks {
+		ticks = append(ticks, update.Tick-col.Tick)
+	}
+	return ticks
 }
 
 // TestScheduledTickQueueOrder verifies that due updates run in the order they were scheduled, regardless of their target
@@ -185,25 +223,19 @@ func TestWorldSaveScheduledUpdates(t *testing.T) {
 func TestScheduledTickQueueOrder(t *testing.T) {
 	var (
 		queue    = newScheduledTickQueue(0)
-		registry = NewBlockRegistry()
+		registry BlockRegistry
 		executed []int
 	)
-	tick := func(pos cube.Pos) {
+	registry = tickFuncRegistry(func(pos cube.Pos) {
 		if executed = append(executed, pos[0]); len(executed) == 1 {
 			queue.schedule(registry, pos, tickFuncBlock{}, time.Second/20)
 			queue.retarget(registry, cube.Pos{2, 64}, tickFuncBlock{state: 1}, tickFuncBlock{})
 		}
-	}
-	for state := range 2 {
-		b := tickFuncBlock{state: state, f: tick}
-		name, properties := b.EncodeBlock()
-		registry.RegisterBlockState(BlockState{Name: name, Properties: properties})
-		registry.RegisterBlock(b)
-	}
+	})
 	w := Config{Synchronous: true, Blocks: registry}.New()
 	defer w.Close()
 
-	runWorld(w, func(tx *Tx) {
+	<-w.exec(func(tx *Tx) {
 		for x, delay := range []time.Duration{3, 1, 2, 4} {
 			b := tickFuncBlock{}
 			tx.SetBlock(cube.Pos{x, 64}, b, nil)
@@ -223,7 +255,49 @@ func TestScheduledTickQueueOrder(t *testing.T) {
 	})
 }
 
-// TestEntityHandlesWithin verifies that handles are yielded across chunks without opening their entities.
+// TestScheduledTickQueueRemoveChunkKeepsOrder verifies that updates left after removing a chunk, on its own or detached
+// with others, all run at their exact tick, including those retargeted in the meantime.
+func TestScheduledTickQueueRemoveChunkKeepsOrder(t *testing.T) {
+	for _, detach := range []bool{false, true} {
+		var executed []int
+		registry := tickFuncRegistry(func(pos cube.Pos) { executed = append(executed, pos[2]) })
+		w := Config{Synchronous: true, Blocks: registry}.New()
+		defer w.Close()
+
+		<-w.exec(func(tx *Tx) {
+			queue := newScheduledTickQueue(0)
+			for i := range 64 {
+				// Every tick has one update, with those at even ticks in the chunk removed.
+				tick := 1 + i*37%64
+				pos := cube.Pos{(1 - tick%2) * 16, 64 + tick/16, tick % 16}
+				tx.SetBlock(pos, tickFuncBlock{}, nil)
+				queue.schedule(registry, pos, tickFuncBlock{state: 1}, time.Duration(tick)*time.Second/20)
+			}
+			if detach {
+				queue.detachChunks([]ChunkPos{{0, 0}, {1, 0}})
+			}
+			for index := range maps.Clone(queue.furthestTicks) {
+				queue.retarget(registry, index.pos, tickFuncBlock{state: 1}, tickFuncBlock{})
+			}
+			queue.removeChunk(ChunkPos{1, 0})
+			queue.attachChunks()
+
+			for tick := 1; tick <= 64; tick++ {
+				executed = nil
+				queue.tick(tx, int64(tick))
+				if want := []int{tick % 16}[:tick%2]; !slices.Equal(executed, want) {
+					t.Errorf("detach=%t: updates executed at tick %d = %v, want %v", detach, tick, executed, want)
+				}
+			}
+			if len(queue.ticks) != 0 || len(queue.furthestTicks) != 0 || len(queue.detached) != 0 {
+				t.Errorf("detach=%t: queue not empty after all ticks: %v", detach, queue)
+			}
+		})
+	}
+}
+
+// TestEntityHandlesWithin verifies that handles are yielded across chunks without opening their entities, and that
+// entities removed while iterating are skipped.
 func TestEntityHandlesWithin(t *testing.T) {
 	w := Config{Synchronous: true}.New()
 	defer w.Close()
@@ -231,19 +305,30 @@ func TestEntityHandlesWithin(t *testing.T) {
 	state := &blockingOpenState{firstOpen: make(chan struct{}), secondOpen: make(chan struct{}), release: make(chan struct{})}
 	close(state.release)
 
-	runWorld(w, func(tx *Tx) {
+	<-w.exec(func(tx *Tx) {
 		var want []*EntityHandle
-		for _, x := range []float64{15.5, 16.5, 20} {
+		for _, x := range []float64{15.4, 15.5, 16.5, 20} {
 			h := EntitySpawnOpts{Position: mgl64.Vec3{x, 4, 0}}.New(blockingOpenType{}, blockingOpenConfig{state: state})
 			tx.AddEntity(h)
 			want = append(want, h)
 		}
-		opens := state.opens.Load()
-		if got := slices.Collect(tx.EntityHandlesWithin(cube.Box(15, 0, -1, 17, 5, 1))); !slices.Equal(got, want[:2]) {
-			t.Errorf("handles within box = %v, want %v", got, want[:2])
+		handles, opens := tx.EntityHandlesWithin(cube.Box(15, 0, -1, 17, 5, 1)), state.opens.Load()
+		if got := slices.Collect(handles); !slices.Equal(got, want[:3]) {
+			t.Errorf("handles within box = %v, want %v", got, want[:3])
 		}
 		if got := state.opens.Load(); got != opens {
 			t.Errorf("EntityHandlesWithin opened %d entities, want 0", got-opens)
+		}
+
+		var got []*EntityHandle
+		for h := range handles {
+			if got = append(got, h); h == want[0] {
+				e, _ := want[1].Entity(tx)
+				tx.RemoveEntity(e)
+			}
+		}
+		if want := []*EntityHandle{want[0], want[2]}; !slices.Equal(got, want) {
+			t.Errorf("handles after removing an entity while iterating = %v, want %v", got, want)
 		}
 	})
 }
@@ -271,6 +356,38 @@ func (b tickFuncBlock) EncodeBlock() (string, map[string]any) {
 func (b tickFuncBlock) Hash() (uint64, uint64)                          { return 1 << 41, uint64(b.state) }
 func (tickFuncBlock) Model() BlockModel                                 { return nil }
 func (b tickFuncBlock) ScheduledTick(pos cube.Pos, _ *Tx, _ *rand.Rand) { b.f(pos) }
+
+// tickFuncRegistry returns a BlockRegistry with both states of a tickFuncBlock that calls f.
+func tickFuncRegistry(f func(cube.Pos)) BlockRegistry {
+	registry := NewBlockRegistry()
+	for state := range 2 {
+		b := tickFuncBlock{state: state, f: f}
+		name, properties := b.EncodeBlock()
+		registry.RegisterBlockState(BlockState{Name: name, Properties: properties})
+		registry.RegisterBlock(b)
+	}
+	return registry
+}
+
+// closeFuncType is an entity type with entities that call f when closed.
+type closeFuncType struct {
+	testEntityType
+	f func()
+}
+
+func (c closeFuncType) Open(_ *Tx, handle *EntityHandle, data *EntityData) Entity {
+	return &closeFuncEntity{testEntity: testEntity{handle: handle, data: data}, f: c.f}
+}
+
+type closeFuncEntity struct {
+	testEntity
+	f func()
+}
+
+func (e *closeFuncEntity) Close() error {
+	e.f()
+	return nil
+}
 
 type testEntityConfig struct{}
 
