@@ -3,7 +3,10 @@ package creative
 import (
 	_ "embed"
 	"fmt"
+	"slices"
+	"sync"
 
+	"github.com/df-mc/dragonfly/server/internal/iteminternal"
 	"github.com/df-mc/dragonfly/server/internal/nbtconv"
 	// The following four imports are essential for this package: They make sure this package is loaded after
 	// all these imports. This ensures that all blocks and items are registered before the creative items are
@@ -40,30 +43,43 @@ type Group struct {
 // Groups returns a list with all groups that have been registered as a creative group. These groups will be
 // accessible by players in-game who have creative mode enabled.
 func Groups() []Group {
-	return creativeGroups
+	mu.RLock()
+	defer mu.RUnlock()
+	return slices.Clip(creativeGroups)
 }
 
 // RegisterGroup registers a group as a creative group, exposing it in the creative inventory. It can then
 // be referenced using its name when calling RegisterItem.
 func RegisterGroup(group Group) {
+	mu.Lock()
+	defer mu.Unlock()
 	creativeGroups = append(creativeGroups, group)
+	iteminternal.CatalogueRevision.Add(1)
 }
 
 // Items returns a list with all items that have been registered as a creative item. These items will
 // be accessible by players in-game who have creative mode enabled.
 func Items() []Item {
-	return creativeItemStacks
+	mu.RLock()
+	defer mu.RUnlock()
+	return slices.Clip(creativeItemStacks)
 }
 
 // RegisterItem registers an item as a creative item, exposing it in the creative inventory.
 func RegisterItem(item Item) {
+	mu.Lock()
+	defer mu.Unlock()
 	creativeItemStacks = append(creativeItemStacks, item)
+	iteminternal.CatalogueRevision.Add(1)
 }
 
 var (
 	//go:embed creative_items.nbt
 	creativeItemData []byte
 
+	// mu guards creativeGroups and creativeItemStacks. Both are only ever appended to, so slices of them may be read
+	// without holding mu.
+	mu sync.RWMutex
 	// creativeGroups holds a list of all groups that were registered to the creative inventory using
 	// RegisterGroup.
 	creativeGroups []Group
@@ -110,15 +126,16 @@ func registerCreativeItems() {
 		c := Category{category(group.Category)}
 		RegisterGroup(Group{Category: c, Name: name, Icon: st})
 	}
+	groups := Groups()
 	for _, data := range m.Items {
-		if data.GroupIndex >= int32(len(creativeGroups)) {
+		if data.GroupIndex >= int32(len(groups)) {
 			panic(fmt.Errorf("invalid group index %v for item %v", data.GroupIndex, data.Name))
 		}
 		st, ok := itemStackFromEntry(data)
 		if !ok {
 			continue
 		}
-		RegisterItem(Item{st, creativeGroups[data.GroupIndex].Name})
+		RegisterItem(Item{st, groups[data.GroupIndex].Name})
 	}
 }
 

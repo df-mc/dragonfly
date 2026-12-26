@@ -84,6 +84,8 @@ type Session struct {
 
 	lastChunkPos world.ChunkPos
 
+	// recipes holds the recipes sent to the client by their network ID. It is shared between sessions and must not be
+	// modified.
 	recipes map[uint32]recipe.Recipe
 
 	blobMu                sync.Mutex
@@ -173,6 +175,10 @@ type Config struct {
 	// table. If nil, a package-level default list is used.
 	List *List
 
+	// Catalogue caches the recipes and creative inventory sent to the client.
+	// If nil, they are encoded again for every Session.
+	Catalogue *Catalogue
+
 	// HandleStop is called once when the Session is closed. The transaction is
 	// nil if the Controllable could not be restored to any world, such as when
 	// both its current world and respawn destination closed during teardown.
@@ -214,7 +220,6 @@ func (conf Config) New(conn Conn) *Session {
 		conn:                   conn,
 		currentEntityRuntimeID: 1,
 		heldSlot:               new(uint32),
-		recipes:                make(map[uint32]recipe.Recipe),
 		conf:                   conf,
 		hudUpdates:             make(map[hud.Element]bool),
 		hiddenHud:              make(map[hud.Element]struct{}),
@@ -238,9 +243,10 @@ func (conf Config) New(conn Conn) *Session {
 
 	s.registerHandlers()
 	s.sendBiomes()
-	groups, items := creativeContent(s.br)
-	s.writePacket(&packet.CreativeContent{Groups: groups, Items: items})
-	s.sendRecipes()
+	catalogue := conf.Catalogue.load(s.br)
+	s.recipes = catalogue.recipes
+	s.writePacket(cloneCreativeContent(catalogue.creative))
+	s.writePacket(cloneCraftingData(catalogue.crafting))
 	s.sendArmourTrimData()
 	s.SendSpeed(0.1)
 	go func() {

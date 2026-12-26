@@ -1,6 +1,9 @@
 package world
 
-import "image/color"
+import (
+	"image/color"
+	"sync"
+)
 
 // Biome is a region in a world with distinct geographical features, flora, temperatures, humidity ratings,
 // and sky, water, grass and foliage colours.
@@ -23,6 +26,10 @@ type Biome interface {
 	EncodeBiome() int
 }
 
+// biomesMu guards biomes, biomeByName, biomeRevision and maxVanillaBiomeID. It must not be held while calling methods of
+// a Biome, as those may look up other biomes.
+var biomesMu sync.RWMutex
+
 // biomes holds a map of id => Biome to be used for looking up the biome by an ID. It is registered
 // to when calling RegisterBiome.
 var biomes = map[int]Biome{}
@@ -31,28 +38,39 @@ var biomeByName = map[string]Biome{}
 
 // RegisterBiome registers a biome to the map so that it can be saved and loaded with the world.
 func RegisterBiome(b Biome) {
-	id := b.EncodeBiome()
+	id, name := b.EncodeBiome(), b.String()
+
+	biomesMu.Lock()
+	defer biomesMu.Unlock()
 	if _, ok := biomes[id]; ok {
-		panic("cannot register the same biome (" + b.String() + ") twice")
+		panic("cannot register the same biome (" + name + ") twice")
 	}
 	biomes[id] = b
-	biomeByName[b.String()] = b
+	biomeByName[name] = b
+	biomeRevision++
+	biomeDefinitions.Store(nil)
 }
 
 // BiomeByID looks up a biome by the ID and returns it if found.
 func BiomeByID(id int) (Biome, bool) {
+	biomesMu.RLock()
+	defer biomesMu.RUnlock()
 	e, ok := biomes[id]
 	return e, ok
 }
 
 // BiomeByName looks up a biome by the name and returns it if found.
 func BiomeByName(name string) (Biome, bool) {
+	biomesMu.RLock()
+	defer biomesMu.RUnlock()
 	e, ok := biomeByName[name]
 	return e, ok
 }
 
 // Biomes returns a slice of all registered biomes.
 func Biomes() []Biome {
+	biomesMu.RLock()
+	defer biomesMu.RUnlock()
 	bs := make([]Biome, 0, len(biomes))
 	for _, b := range biomes {
 		bs = append(bs, b)

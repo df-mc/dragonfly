@@ -33,8 +33,8 @@ type Stack struct {
 	enchantments map[EnchantmentType]Enchantment
 }
 
-// NewStack returns a new stack using the item type and the count passed. NewStack panics if the count passed
-// is negative or if the item type passed is nil.
+// NewStack returns a new stack using the item type and the count passed. An empty Stack is returned if the item
+// type is air. NewStack panics if the count passed is negative or if the item type passed is nil.
 func NewStack(t world.Item, count int) Stack {
 	if count < 0 {
 		panic("cannot use negative count for item stack")
@@ -42,7 +42,17 @@ func NewStack(t world.Item, count int) Stack {
 	if t == nil {
 		panic("cannot have a stack with item type nil")
 	}
+	if isAir(t) {
+		return Stack{}
+	}
 	return Stack{item: t, count: count, id: newID()}
+}
+
+// isAir checks if the item passed is air. No Stack may ever hold air, so that Stack.Empty does not need to encode its
+// item.
+func isAir(t world.Item) bool {
+	name, _ := t.EncodeItem()
+	return name == "minecraft:air"
 }
 
 // Count returns the amount of items that is present on the stack. The count is guaranteed never to be
@@ -170,19 +180,15 @@ func (s Stack) AsBreakable() Stack {
 	return s
 }
 
-// Empty checks if the stack is empty (has a count of 0).
+// Empty checks if the stack is empty (has a count of 0 or holds no item).
 func (s Stack) Empty() bool {
-	if s.Count() == 0 || s.item == nil {
-		return true
-	}
-	name, _ := s.item.EncodeItem()
-	return name == "minecraft:air"
+	return s.count == 0 || s.item == nil
 }
 
 // Item returns the item that the stack holds. If the stack is considered empty (Stack.Empty()), Item will
 // always return nil.
 func (s Stack) Item() world.Item {
-	if s.Empty() || s.item == nil {
+	if s.Empty() {
 		return nil
 	}
 	return s.item
@@ -206,7 +212,9 @@ func (s Stack) AttackDamage() float64 {
 func (s Stack) WithCustomName(a ...any) Stack {
 	s.customName = format(a)
 	if nameable, ok := s.Item().(nameable); ok {
-		s.item = nameable.WithName(a...)
+		if s.item = nameable.WithName(a...); s.item == nil || isAir(s.item) {
+			return Stack{}
+		}
 	}
 	return s
 }

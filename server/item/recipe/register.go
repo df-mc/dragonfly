@@ -1,17 +1,21 @@
 package recipe
 
 import (
+	"github.com/df-mc/dragonfly/server/internal/iteminternal"
 	"github.com/df-mc/dragonfly/server/internal/sliceutil"
 	"github.com/df-mc/dragonfly/server/item"
 	"github.com/df-mc/dragonfly/server/world"
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"unsafe"
 )
 
-// recipes is a list of each recipe.
 var (
+	// mu guards all variables below.
+	mu sync.RWMutex
+	// recipes is a list of each recipe.
 	recipes []Recipe
 	// dynamicRecipes is a list of each dynamic recipe.
 	dynamicRecipes []DynamicRecipe
@@ -23,17 +27,24 @@ var (
 
 // Recipes returns each recipe in a slice.
 func Recipes() []Recipe {
+	mu.RLock()
+	defer mu.RUnlock()
 	return slices.Clone(recipes)
 }
 
 // DynamicRecipes returns each dynamic recipe in a slice.
 func DynamicRecipes() []DynamicRecipe {
+	mu.RLock()
+	defer mu.RUnlock()
 	return slices.Clone(dynamicRecipes)
 }
 
 // Register registers a new recipe.
 func Register(recipe Recipe) {
+	mu.Lock()
+	defer mu.Unlock()
 	recipes = append(recipes, recipe)
+	iteminternal.CatalogueRevision.Add(1)
 
 	_, ok := recipe.(PotionContainerChange)
 	p, okTwo := recipe.(Potion)
@@ -64,6 +75,8 @@ func Register(recipe Recipe) {
 // Perform performs the recipe with the given block and inputs and returns the outputs. If the inputs do not map to
 // any outputs, false is returned for the second return value.
 func Perform(block string, input ...world.Item) (output []item.Stack, ok bool) {
+	mu.RLock()
+	defer mu.RUnlock()
 	blockInd, ok := index[block]
 	if !ok {
 		// Block specific index didn't exist.
@@ -118,6 +131,8 @@ func hashItems(items []world.Item, useMeta bool) string {
 
 // ValidBrewingReagent checks if the world.Item is a brewing reagent.
 func ValidBrewingReagent(i world.Item) bool {
+	mu.RLock()
+	defer mu.RUnlock()
 	name, _ := i.EncodeItem()
 	_, exists := reagent[name]
 	return exists
@@ -126,5 +141,7 @@ func ValidBrewingReagent(i world.Item) bool {
 // RegisterDynamic registers a new dynamic recipe. Dynamic recipes are not sent to the client
 // and are validated server-side.
 func RegisterDynamic(recipe DynamicRecipe) {
+	mu.Lock()
+	defer mu.Unlock()
 	dynamicRecipes = append(dynamicRecipes, recipe)
 }

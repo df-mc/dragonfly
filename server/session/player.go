@@ -110,8 +110,8 @@ func (s *Session) sendBiomes() {
 	})
 }
 
-// sendRecipes sends the current crafting recipes to the session.
-func (s *Session) sendRecipes() {
+// craftingData returns all registered recipes as a packet, along with a map holding them by their network ID.
+func craftingData(br world.BlockRegistry) (*packet.CraftingData, map[uint32]recipe.Recipe) {
 	var (
 		shapedRecipes            []protocol.ShapedRecipe
 		shapelessRecipes         []protocol.ShapelessRecipe
@@ -123,17 +123,19 @@ func (s *Session) sendRecipes() {
 		potionContainerChange    []protocol.PotionContainerChangeRecipe
 	)
 
-	for index, i := range recipe.Recipes() {
+	registered := recipe.Recipes()
+	recipes := make(map[uint32]recipe.Recipe, len(registered))
+	for index, i := range registered {
 		networkID := uint32(index) + 1
-		s.recipes[networkID] = i
+		recipes[networkID] = i
 
 		switch i := i.(type) {
 		case recipe.Shapeless:
 			shapelessRecipes = append(shapelessRecipes, protocol.ShapelessRecipe{
 				RecipeID:        uuid.New().String(),
 				Priority:        int32(i.Priority()),
-				Input:           stacksToIngredientItems(s.br, i.Input()),
-				Output:          stacksToRecipeStacks(s.br, i.Output()),
+				Input:           stacksToIngredientItems(br, i.Input()),
+				Output:          stacksToRecipeStacks(br, i.Output()),
 				Block:           i.Block(),
 				RecipeNetworkID: networkID,
 			})
@@ -141,8 +143,8 @@ func (s *Session) sendRecipes() {
 			userDataShapelessRecipes = append(userDataShapelessRecipes, protocol.UserDataShapelessRecipe{ShapelessRecipe: protocol.ShapelessRecipe{
 				RecipeID:        uuid.New().String(),
 				Priority:        int32(i.Priority()),
-				Input:           stacksToIngredientItems(s.br, i.Input()),
-				Output:          stacksToRecipeStacks(s.br, i.Output()),
+				Input:           stacksToIngredientItems(br, i.Input()),
+				Output:          stacksToRecipeStacks(br, i.Output()),
 				Block:           i.Block(),
 				RecipeNetworkID: networkID,
 			}})
@@ -157,14 +159,14 @@ func (s *Session) sendRecipes() {
 				Priority:        int32(i.Priority()),
 				Width:           int32(i.Shape().Width()),
 				Height:          int32(i.Shape().Height()),
-				Input:           stacksToIngredientItems(s.br, i.Input()),
-				Output:          stacksToRecipeStacks(s.br, i.Output()),
+				Input:           stacksToIngredientItems(br, i.Input()),
+				Output:          stacksToRecipeStacks(br, i.Output()),
 				Block:           i.Block(),
 				AssumeSymmetry:  true,
 				RecipeNetworkID: networkID,
 			})
 		case recipe.SmithingTransform:
-			input, output := stacksToIngredientItems(s.br, i.Input()), stacksToRecipeStacks(s.br, i.Output())
+			input, output := stacksToIngredientItems(br, i.Input()), stacksToRecipeStacks(br, i.Output())
 			smithingTransformRecipes = append(smithingTransformRecipes, protocol.SmithingTransformRecipe{
 				RecipeID:        uuid.New().String(),
 				Base:            input[0],
@@ -175,7 +177,7 @@ func (s *Session) sendRecipes() {
 				RecipeNetworkID: networkID,
 			})
 		case recipe.SmithingTrim:
-			input := stacksToIngredientItems(s.br, i.Input())
+			input := stacksToIngredientItems(br, i.Input())
 			smithingTrimRecipes = append(smithingTrimRecipes, protocol.SmithingTrimRecipe{
 				RecipeID:        uuid.New().String(),
 				Base:            input[0],
@@ -210,7 +212,7 @@ func (s *Session) sendRecipes() {
 			})
 		}
 	}
-	s.writePacket(&packet.CraftingData{
+	return &packet.CraftingData{
 		ShapedRecipes:                shapedRecipes,
 		ShapelessRecipes:             shapelessRecipes,
 		MultiRecipes:                 multiRecipes,
@@ -220,7 +222,7 @@ func (s *Session) sendRecipes() {
 		PotionRecipes:                potionRecipes,
 		PotionContainerChangeRecipes: potionContainerChange,
 		ClearRecipes:                 true,
-	})
+	}, recipes
 }
 
 // sendArmourTrimData sends the armour trim data.
@@ -1109,10 +1111,13 @@ func stacksToIngredientItems(_ world.BlockRegistry, inputs []recipe.Item) []prot
 	return items
 }
 
-// creativeContent returns all creative groups, and creative inventory items as protocol item stacks.
-func creativeContent(br world.BlockRegistry) ([]protocol.CreativeGroup, []protocol.CreativeItem) {
-	groups := make([]protocol.CreativeGroup, 0, len(creative.Groups()))
-	for _, group := range creative.Groups() {
+// creativeContent returns all creative groups and creative inventory items as a packet.
+func creativeContent(br world.BlockRegistry) *packet.CreativeContent {
+	// The group of an item is registered before the item, so getting items first means no groups can be missing.
+	registeredItems, registeredGroups := creative.Items(), creative.Groups()
+
+	groups := make([]protocol.CreativeGroup, 0, len(registeredGroups))
+	for _, group := range registeredGroups {
 		groups = append(groups, protocol.CreativeGroup{
 			Category: group.Category.Uint8(),
 			Name:     group.Name,
@@ -1120,9 +1125,9 @@ func creativeContent(br world.BlockRegistry) ([]protocol.CreativeGroup, []protoc
 		})
 	}
 
-	it := make([]protocol.CreativeItem, 0, len(creative.Items()))
-	for index, i := range creative.Items() {
-		group := slices.IndexFunc(creative.Groups(), func(group creative.Group) bool {
+	it := make([]protocol.CreativeItem, 0, len(registeredItems))
+	for index, i := range registeredItems {
+		group := slices.IndexFunc(registeredGroups, func(group creative.Group) bool {
 			return group.Name == i.Group
 		})
 		if group < 0 {
@@ -1134,7 +1139,7 @@ func creativeContent(br world.BlockRegistry) ([]protocol.CreativeGroup, []protoc
 			GroupIndex:            uint32(group),
 		})
 	}
-	return groups, it
+	return &packet.CreativeContent{Groups: groups, Items: it}
 }
 
 // deleteDamage strips the damage from a protocol item.
