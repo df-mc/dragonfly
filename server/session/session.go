@@ -33,8 +33,8 @@ import (
 // Session handles incoming packets from connections and sends outgoing packets by providing a thin layer
 // of abstraction over direct packets. A Session basically 'controls' an entity.
 type Session struct {
-	conf                           Config
-	once, connOnce, listRemoveOnce sync.Once
+	conf           Config
+	once, connOnce sync.Once
 
 	ent *world.EntityHandle
 	// c is the Controllable passed to Spawn. It is only used to close the
@@ -42,6 +42,8 @@ type Session struct {
 	c Controllable
 	// world is the World that the Controllable was last opened in.
 	world atomic.Pointer[world.World]
+	// joined is set once other players were told that the Controllable joined.
+	joined atomic.Bool
 
 	conn     Conn
 	handlers map[uint32]packetHandler
@@ -185,6 +187,9 @@ type Config struct {
 	// nil if the Controllable could not be restored to any world, such as when
 	// both its current world and respawn destination closed during teardown.
 	HandleStop func(*world.Tx, Controllable)
+	// HandleClosed, if not nil, is called once after HandleStop, when the
+	// Session is no longer in its List and its Controllable not in any world.
+	HandleClosed func(Controllable)
 	// BlockRegistry overrides the registry used for network serialization. If nil, world.DefaultBlockRegistry is used.
 	BlockRegistry world.BlockRegistry
 }
@@ -292,15 +297,15 @@ func (s *Session) list() *List {
 }
 
 // Spawn makes the Controllable passed spawn in the world.World. If the
-// connection closes before Spawn returns, the Controllable is closed instead.
-func (s *Session) Spawn(c Controllable, tx *world.Tx) {
+// connection closes before it spawned, Spawn closes the Controllable and
+// returns false.
+func (s *Session) Spawn(c Controllable, tx *world.Tx) (spawned bool) {
 	s.c = c
 	if s.connectionClosed() {
-		go s.stop()
-		return
+		s.abortSpawn(tx)
+		return false
 	}
 
-	var spawned bool
 	defer func() {
 		if spawned {
 			return
@@ -337,19 +342,37 @@ func (s *Session) Spawn(c Controllable, tx *world.Tx) {
 	s.sendInv(s.armour.Inventory(), protocol.WindowIDArmour)
 
 	s.Chat().Subscribe(c)
+	s.joined.Store(true)
 	if !s.conf.JoinMessage.Zero() {
 		s.Chat().Writet(s.conf.JoinMessage, s.conn.IdentityData().DisplayName)
 	}
 
+	if !s.start() {
+		s.abortSpawn(tx)
+		return false
+	}
+	return true
+}
+
+// start starts serving the connection. It returns false if it was closed.
+func (s *Session) start() bool {
 	s.closeMu.Lock()
 	defer s.closeMu.Unlock()
 	if s.connectionClosed() {
-		go s.stop()
-		return
+		return false
 	}
-	spawned = true
 	go s.background()
 	go s.handlePackets()
+	return true
+}
+
+// abortSpawn closes the Controllable if its connection closed while it spawned.
+func (s *Session) abortSpawn(tx *world.Tx) {
+	if e, ok := s.ent.Entity(tx); ok {
+		_ = e.Close()
+	}
+	// The Controllable may be in another World, or still have to respawn.
+	go s.stop()
 }
 
 // Close closes the session, which in turn closes the controllable and the connection that the session
@@ -376,6 +399,9 @@ func (s *Session) close(tx *world.Tx, c Controllable) {
 		_ = s.viewLayer.Close()
 	}
 
+	if s.conf.HandleClosed != nil {
+		defer s.conf.HandleClosed(c)
+	}
 	s.conf.HandleStop(tx, c)
 
 	// Clear the inventories so that they no longer hold references to the connection.
@@ -388,7 +414,7 @@ func (s *Session) close(tx *world.Tx, c Controllable) {
 		s.chunkLoader.Close(tx)
 	}
 
-	if !s.conf.QuitMessage.Zero() {
+	if s.joined.Load() && !s.conf.QuitMessage.Zero() {
 		s.Chat().Writet(s.conf.QuitMessage, s.conn.IdentityData().DisplayName)
 	}
 	s.Chat().Unsubscribe(c)
@@ -402,24 +428,16 @@ func (s *Session) close(tx *world.Tx, c Controllable) {
 
 	// This should always be called last due to the timing of the removal of
 	// entity runtime IDs.
-	s.removeFromList(c)
-}
-
-// removeFromList removes the session from its session list at most once and
-// clears its local entity runtime ID mappings.
-func (s *Session) removeFromList(c Controllable) {
-	s.listRemoveOnce.Do(func() {
-		s.list().remove(s, c)
-		s.entityMutex.Lock()
-		clear(s.entityRuntimeIDs)
-		clear(s.entities)
-		s.entityMutex.Unlock()
-	})
+	s.list().remove(s, c)
+	s.entityMutex.Lock()
+	clear(s.entityRuntimeIDs)
+	clear(s.entities)
+	s.entityMutex.Unlock()
 }
 
 // CloseConnection closes the underlying connection of the session so that the session ends up being closed
 // eventually. The connection is closed in the background, because it may wait for the client to acknowledge
-// its last packets. If the entity of the session was already closed, the session is removed from its list.
+// its last packets.
 func (s *Session) CloseConnection() {
 	s.connOnce.Do(func() {
 		s.closeMu.Lock()
@@ -427,9 +445,6 @@ func (s *Session) CloseConnection() {
 		s.closeMu.Unlock()
 
 		go func() { _ = s.conn.Close() }()
-		if s.ent != nil && s.ent.Closed() {
-			s.removeFromList(nil)
-		}
 	})
 }
 

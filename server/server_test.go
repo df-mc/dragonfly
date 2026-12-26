@@ -19,18 +19,20 @@ import (
 	"github.com/sandertv/gophertunnel/minecraft"
 	"github.com/sandertv/gophertunnel/minecraft/protocol/login"
 	"github.com/sandertv/gophertunnel/minecraft/protocol/packet"
+	"golang.org/x/text/language"
 )
 
 // A second login must never load player data that the first one still uses.
 func TestLoginRefusedWhilePlayerDataInUse(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		srv, l, prov := newTestServer(t, Config{})
+		c := chat.New()
+		srv, l, prov := newTestServer(t, Config{Chat: c, QuitMessage: chat.MessageQuit})
 		id := uuid.New()
 		refused := func(when string) {
 			t.Helper()
-			loads := prov.loads
-			if c := l.join(id); !c.isClosed() || prov.loads != loads {
-				t.Fatalf("login %v: refused = %v, extra loads = %v", when, c.isClosed(), prov.loads-loads)
+			loads := prov.loadCount()
+			if conn := l.join(id); !conn.isClosed() || prov.loadCount() != loads {
+				t.Fatalf("login %v: refused = %v, extra loads = %v", when, conn.isClosed(), prov.loadCount()-loads)
 			}
 		}
 
@@ -49,8 +51,23 @@ func TestLoginRefusedWhilePlayerDataInUse(t *testing.T) {
 		})
 		synctest.Wait()
 		refused("during save")
+
+		// The quit message is sent after saving, but before the session leaves
+		// the player list.
+		var closing *testConn
+		c.Subscribe(subscriber{f: func() {
+			if closing == nil {
+				closing = newTestConn(id)
+				l.conns <- closing
+				time.Sleep(time.Second)
+			}
+		}})
 		close(prov.gate)
+		time.Sleep(2 * time.Second)
 		synctest.Wait()
+		if closing == nil || !closing.isClosed() {
+			t.Fatal("login before the session finished closing was not refused")
+		}
 
 		if second := l.join(id); !first.isClosed() || second.isClosed() {
 			t.Fatal("login after save was refused")
@@ -61,40 +78,58 @@ func TestLoginRefusedWhilePlayerDataInUse(t *testing.T) {
 	})
 }
 
-// A client that never finishes spawning must not hold its connection and UUID.
+// A client that never finishes spawning must not hold its connection and UUID,
+// nor be told that it timed out if the Server closed.
 func TestStalledSpawnTimesOut(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		_, l, _ := newTestServer(t, Config{})
-		stalled := newTestConn(uuid.New())
-		stalled.stall = true
-		l.conns <- stalled
-		time.Sleep(startGameTimeout + time.Second)
-		if !stalled.isClosed() {
-			t.Fatal("stalled connection was not closed")
+		srv, l, _ := newTestServer(t, Config{})
+		stall := func() *testConn {
+			conn := newTestConn(uuid.New())
+			conn.stall = true
+			l.conns <- conn
+			synctest.Wait()
+			return conn
 		}
-		if l.join(stalled.id).isClosed() {
+
+		first := stall()
+		time.Sleep(startGameTimeout)
+		synctest.Wait()
+		if !first.isClosed() || first.reason != "Connection timeout." {
+			t.Fatalf("stalled connection: closed = %v, reason = %q", first.isClosed(), first.reason)
+		}
+		if l.join(first.id).isClosed() {
 			t.Fatal("UUID of the stalled connection was not released")
+		}
+
+		second := stall()
+		_ = srv.Close()
+		if want := chat.MessageServerDisconnect.Resolve(language.English); second.reason != want {
+			t.Fatalf("connection stalled during shutdown: reason = %q, want %q", second.reason, want)
 		}
 	})
 }
 
 // Closing a player at any point while it spawns must close it exactly like one
-// that did spawn.
+// that did spawn, but Accept must not return it.
 func TestCloseWhileSpawning(t *testing.T) {
 	disconnect := func(p *player.Player) { p.Disconnect("no entry") }
 	closeConn := func(p *player.Player) { p.Data().Session.CloseConnection() }
-	panics := func(*player.Player) { panic("handler panicked") }
+	panics := func(*player.Player) { panic(errHandlerPanic) }
 
-	for name, test := range map[string]struct{ onAdd, onJoinMessage func(p *player.Player) }{
+	for name, test := range map[string]struct {
+		onAdd, onJoinMessage func(p *player.Player)
+		// messages is the number of join and quit messages expected.
+		messages int
+	}{
 		"disconnect in HandleEntitySpawn":        {onAdd: disconnect},
 		"connection closed in HandleEntitySpawn": {onAdd: closeConn},
 		"panic in HandleEntitySpawn":             {onAdd: panics},
-		"connection closed by join message":      {onJoinMessage: closeConn},
+		"connection closed by join message":      {onJoinMessage: closeConn, messages: 2},
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				c := chat.New()
-				srv, l, prov := newTestServer(t, Config{Chat: c, JoinMessage: chat.MessageJoin})
+				srv, l, prov := newTestServer(t, Config{Chat: c, JoinMessage: chat.MessageJoin, QuitMessage: chat.MessageQuit})
 				viewer := l.join(uuid.New())
 				time.Sleep(time.Second)
 
@@ -105,8 +140,9 @@ func TestCloseWhileSpawning(t *testing.T) {
 						test.onAdd(p)
 					}
 				}})
+				messages := 0
 				c.Subscribe(subscriber{f: func() {
-					if test.onJoinMessage != nil {
+					if messages++; test.onJoinMessage != nil {
 						test.onJoinMessage(spawning)
 					}
 				}})
@@ -115,8 +151,14 @@ func TestCloseWhileSpawning(t *testing.T) {
 				if _, online := srv.Player(id); online || !conn.isClosed() || srv.PlayerCount() != 1 {
 					t.Fatal("player is still online")
 				}
-				if _, saved := prov.saved[id]; !saved {
+				if _, yielded := l.yielded.Load(id); yielded {
+					t.Fatal("Accept returned a player that did not spawn")
+				}
+				if !prov.hasSaved(id) {
 					t.Fatal("player data was not saved")
+				}
+				if messages != test.messages {
+					t.Fatalf("%v join and quit messages were sent, want %v", messages, test.messages)
 				}
 				time.Sleep(time.Second)
 				if added, removed := viewer.count(packet.IDAddPlayer), viewer.count(packet.IDRemoveActor); added != 1 || removed != 1 {
@@ -256,8 +298,14 @@ func newTestServer(t *testing.T, conf Config) (*Server, *testListener, *testProv
 		for running := true; running; {
 			func() {
 				// Handlers that panic while a player spawns do so through Accept.
-				defer func() { running = recover() != nil }()
-				for range srv.Accept() {
+				defer func() {
+					r := recover()
+					if running = r != nil; running && r != errHandlerPanic {
+						panic(r)
+					}
+				}()
+				for p := range srv.Accept() {
+					l.yielded.Store(p.UUID(), true)
 				}
 			}()
 		}
@@ -265,6 +313,9 @@ func newTestServer(t *testing.T, conf Config) (*Server, *testListener, *testProv
 	t.Cleanup(func() { _ = srv.Close() })
 	return srv, l, prov
 }
+
+// errHandlerPanic is the only value that handlers in tests may panic with.
+var errHandlerPanic = errors.New("handler panicked")
 
 func mustCall[T any](t *testing.T, h *world.EntityHandle, f func(p *player.Player) T) T {
 	t.Helper()
@@ -279,6 +330,8 @@ func mustCall[T any](t *testing.T, h *world.EntityHandle, f func(p *player.Playe
 type testListener struct {
 	conns  chan *testConn
 	closed chan struct{}
+	// yielded holds the UUIDs of all players returned by Server.Accept.
+	yielded sync.Map
 }
 
 // join connects a client and waits until it either spawned or was refused.
@@ -298,7 +351,10 @@ func (l *testListener) Accept() (session.Conn, error) {
 	}
 }
 
-func (l *testListener) Disconnect(conn session.Conn, _ string) error { return conn.Close() }
+func (l *testListener) Disconnect(conn session.Conn, reason string) error {
+	conn.(*testConn).reason = reason
+	return conn.Close()
+}
 
 func (l *testListener) Close() error {
 	close(l.closed)
@@ -313,6 +369,8 @@ type testConn struct {
 
 	once   sync.Once
 	closed chan struct{}
+	// reason is the message that the Listener disconnected the client with.
+	reason string
 
 	mu      sync.Mutex
 	written map[uint32]int
@@ -378,12 +436,25 @@ func (c *testConn) RemoteAddr() net.Addr         { return &net.UDPAddr{} }
 // testProvider is a player.Provider that keeps data in memory. If gate is set,
 // it blocks Load and Save until it is closed. If w is set, new players join it.
 type testProvider struct {
-	gate  chan struct{}
-	w     *world.World
-	loads int
+	gate chan struct{}
+	w    *world.World
 
 	mu    sync.Mutex
+	loads int
 	saved map[uuid.UUID]player.Config
+}
+
+func (p *testProvider) loadCount() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.loads
+}
+
+func (p *testProvider) hasSaved(id uuid.UUID) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	_, ok := p.saved[id]
+	return ok
 }
 
 func (p *testProvider) Load(id uuid.UUID, dim func(world.Dimension) *world.World) (player.Config, *world.World, error) {

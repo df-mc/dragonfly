@@ -20,8 +20,8 @@ type PortalTravelComputer struct {
 	Teleport func(e Traveller, pos mgl64.Vec3)
 	// SpawnPoint returns the position the entity arrives at when returning from the End; if nil the world spawn is used.
 	SpawnPoint func(tx *world.Tx) mgl64.Vec3
-	// Orphaned is called with the handle of the entity, right before it is closed, if both the source and destination
-	// world closed while the entity travelled.
+	// Orphaned is called with the handle of the entity, right before it is closed, if the entity did not arrive because
+	// the destination world closed or has no linked portal, and could not return because the source world closed.
 	Orphaned func(h *world.EntityHandle)
 	// Player specifies if the entity is a player. Players arrive one block lower on the End platform than other
 	// entities.
