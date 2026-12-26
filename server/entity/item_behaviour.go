@@ -130,9 +130,15 @@ func (i *ItemBehaviour) checkNearby(e *Ent, tx *world.Tx) {
 	pos := e.Position()
 	bbox := e.H().Type().BBox(e)
 	grown := bbox.GrowVec3(mgl64.Vec3{1, 0.5, 1}).Translate(pos)
+	full := i.i.Count() >= i.i.MaxCount()
 
-	for other := range tx.EntitiesWithin(bbox.Translate(pos).Grow(2)) {
-		if e.H() == other.H() || !other.H().Type().BBox(other).Translate(other.Position()).IntersectsWith(grown) {
+	for handle := range tx.EntityHandlesWithin(bbox.Translate(pos).Grow(2)) {
+		if handle == e.H() || (full && handle.Type() == ItemType) {
+			// Full stacks can't merge, so there is no need to open other items.
+			continue
+		}
+		other, ok := handle.Entity(tx)
+		if !ok || !other.H().Type().BBox(other).Translate(other.Position()).IntersectsWith(grown) {
 			continue
 		}
 		if collector, ok := other.(Collector); ok {

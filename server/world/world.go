@@ -921,6 +921,18 @@ func (w *World) removeEntityFromViewLayers(e Entity) {
 // the cube.BBox passed.
 func (w *World) entitiesWithin(tx *Tx, box cube.BBox) iter.Seq[Entity] {
 	return func(yield func(Entity) bool) {
+		for handle := range w.entityHandlesWithin(box) {
+			if ent, ok := handle.Entity(tx); ok && !yield(ent) {
+				return
+			}
+		}
+	}
+}
+
+// entityHandlesWithin returns an iterator that yields the handles of all
+// entities contained within the cube.BBox passed, without opening them.
+func (w *World) entityHandlesWithin(box cube.BBox) iter.Seq[*EntityHandle] {
+	return func(yield func(*EntityHandle) bool) {
 		minPos, maxPos := chunkPosFromVec3(box.Min()), chunkPosFromVec3(box.Max())
 
 		for x := minPos[0]; x <= maxPos[0]; x++ {
@@ -931,11 +943,7 @@ func (w *World) entitiesWithin(tx *Tx, box cube.BBox) iter.Seq[Entity] {
 					continue
 				}
 				for _, handle := range slices.Clone(c.Entities) {
-					if !box.Vec3Within(handle.data.Pos) {
-						continue
-					}
-					ent, ok := handle.Entity(tx)
-					if ok && !yield(ent) {
+					if box.Vec3Within(handle.data.Pos) && !yield(handle) {
 						return
 					}
 				}
@@ -1187,29 +1195,51 @@ func (w *World) PortalDestination(dim Dimension) *World {
 
 // Save saves the World to the provider.
 func (w *World) Save() {
-	<-w.exec(w.save(w.saveChunk))
+	<-w.exec(w.save(w.saveChunks))
 }
 
-// save saves all loaded chunks to the World's provider.
-func (w *World) save(f func(*Tx, ChunkPos, *Column)) execFunc {
+// save saves the World to its provider, calling f to save all loaded chunks.
+func (w *World) save(f func(*Tx)) execFunc {
 	return func(tx *Tx) {
 		if w.conf.ReadOnly {
 			return
 		}
 		w.conf.Log.Debug("Saving chunks in memory to disk...")
-		for pos, c := range w.chunks {
-			f(tx, pos, c)
-		}
+		f(tx)
 		w.conf.Log.Debug("Updating level.dat values...")
 		w.conf.Provider.SaveSettings(w.set)
 	}
 }
 
+// saveChunks saves all loaded chunks that were modified.
+func (w *World) saveChunks(*Tx) {
+	scheduled, saved := w.scheduledUpdates.fromChunk, 0
+	for pos, c := range w.chunks {
+		if !c.modified {
+			continue
+		}
+		if saved++; saved == 2 {
+			// Group updates once rather than searching all of them for every chunk.
+			grouped := w.scheduledUpdates.byChunk()
+			scheduled = func(pos ChunkPos) []scheduledTick { return grouped[pos] }
+		}
+		w.saveChunk(pos, c, scheduled)
+	}
+}
+
+// closeChunks saves and closes all loaded chunks.
+func (w *World) closeChunks(tx *Tx) {
+	for pos, c := range w.chunks {
+		w.closeChunk(tx, pos, c)
+	}
+}
+
 // saveChunk saves a chunk and its entities to disk after compacting the chunk.
-func (w *World) saveChunk(_ *Tx, pos ChunkPos, c *Column) {
+// The scheduled updates of the chunk are obtained by calling scheduled.
+func (w *World) saveChunk(pos ChunkPos, c *Column, scheduled func(ChunkPos) []scheduledTick) {
 	if !w.conf.ReadOnly && c.modified {
 		c.Compact()
-		if err := w.conf.Provider.StoreColumn(pos, w.conf.Dim, w.columnTo(c, pos)); err != nil {
+		if err := w.conf.Provider.StoreColumn(pos, w.conf.Dim, w.columnTo(c, scheduled(pos))); err != nil {
 			w.conf.Log.Error("save chunk: "+err.Error(), "X", pos[0], "Z", pos[1])
 		}
 	}
@@ -1219,7 +1249,7 @@ func (w *World) saveChunk(_ *Tx, pos ChunkPos, c *Column) {
 // Afterwards, scheduled updates from that chunk are removed and all entities
 // in it are closed.
 func (w *World) closeChunk(tx *Tx, pos ChunkPos, c *Column) {
-	w.saveChunk(tx, pos, c)
+	w.saveChunk(pos, c, w.scheduledUpdates.fromChunk)
 	w.scheduledUpdates.removeChunk(pos)
 	w.redstone.removeChunk(pos)
 	// Note: We close c.Entities here because some entities may remove
@@ -1258,7 +1288,7 @@ func (w *World) close() {
 		tx.runDeferred()
 		w.Handle(NopHandler{})
 
-		w.save(w.closeChunk)(tx)
+		w.save(w.closeChunks)(tx)
 	})
 	w.scheduleMu.Lock()
 	w.closeAcceptingEntityTasks.Store(false)
@@ -1569,10 +1599,9 @@ type Column struct {
 	loaders []*Loader
 }
 
-// columnTo converts a Column to a chunk.Column so that it can be written to
-// a provider.
-func (w *World) columnTo(col *Column, pos ChunkPos) *chunk.Column {
-	scheduled := w.scheduledUpdates.fromChunk(pos)
+// columnTo converts a Column and its scheduled updates to a chunk.Column so
+// that it can be written to a provider.
+func (w *World) columnTo(col *Column, scheduled []scheduledTick) *chunk.Column {
 	c := &chunk.Column{
 		Chunk:           col.Chunk,
 		Entities:        make([]chunk.Entity, 0, len(col.Entities)),

@@ -1,6 +1,7 @@
 package world
 
 import (
+	"cmp"
 	"maps"
 	"math/rand/v2"
 	"slices"
@@ -281,9 +282,11 @@ func (g *randUint4) uint4(r *rand.Rand) uint8 {
 // scheduledTickQueue implements a queue for scheduled block updates. Scheduled
 // block updates are both position and block type specific.
 type scheduledTickQueue struct {
-	ticks         []scheduledTick
+	ticks         scheduledTickHeap
+	due           []scheduledTick // Ticks currently being processed by tick.
 	furthestTicks map[scheduledTickIndex]int64
 	currentTick   int64
+	nextOrder     uint64
 }
 
 type scheduledTick struct {
@@ -291,6 +294,60 @@ type scheduledTick struct {
 	b     Block
 	bhash uint64
 	t     int64
+	order uint64 // Position in the order in which ticks were scheduled.
+}
+
+// scheduledTickHeap is a binary min-heap with the earliest scheduled tick at
+// index 0. Unlike container/heap, it does not allocate for every push and pop.
+type scheduledTickHeap []scheduledTick
+
+// push adds a scheduled tick to the heap.
+func (h *scheduledTickHeap) push(t scheduledTick) {
+	*h = append(*h, t)
+	s := *h
+	for i := len(s) - 1; i > 0; {
+		parent := (i - 1) / 2
+		if s[parent].t <= s[i].t {
+			return
+		}
+		s[parent], s[i] = s[i], s[parent]
+		i = parent
+	}
+}
+
+// pop removes the earliest scheduled tick from the heap and returns it.
+func (h *scheduledTickHeap) pop() scheduledTick {
+	s, last := *h, len(*h)-1
+	t := s[0]
+	s[0], s[last] = s[last], scheduledTick{}
+	*h = s[:last]
+	h.down(0)
+	return t
+}
+
+// init restores the heap order after arbitrary changes.
+func (h scheduledTickHeap) init() {
+	for i := len(h)/2 - 1; i >= 0; i-- {
+		h.down(i)
+	}
+}
+
+// down moves the scheduled tick at index i down to its place in the heap.
+func (h scheduledTickHeap) down(i int) {
+	for {
+		child := 2*i + 1
+		if child >= len(h) {
+			return
+		}
+		if right := child + 1; right < len(h) && h[right].t < h[child].t {
+			child = right
+		}
+		if h[i].t <= h[child].t {
+			return
+		}
+		h[i], h[child] = h[child], h[i]
+		i = child
+	}
 }
 
 type scheduledTickIndex struct {
@@ -305,15 +362,17 @@ func newScheduledTickQueue(tick int64) *scheduledTickQueue {
 
 // tick processes scheduled ticks, calling ScheduledTicker.ScheduledTick for any
 // block update that is scheduled for the tick passed, and removing it from the
-// queue.
+// queue. Updates due are processed in the order in which they were scheduled.
 func (queue *scheduledTickQueue) tick(tx *Tx, tick int64) {
 	queue.currentTick = tick
 
+	for len(queue.ticks) > 0 && queue.ticks[0].t <= tick {
+		queue.due = append(queue.due, queue.ticks.pop())
+	}
+	sortScheduledTicks(queue.due)
+
 	w := tx.World()
-	for _, t := range queue.ticks {
-		if t.t > tick {
-			continue
-		}
+	for _, t := range queue.due {
 		b := tx.Block(t.pos)
 		if ticker, ok := b.(ScheduledTicker); ok && w.conf.Blocks.BlockHash(b) == t.bhash {
 			ticker.ScheduledTick(t.pos, tx, w.r)
@@ -325,12 +384,14 @@ func (queue *scheduledTickQueue) tick(tx *Tx, tick int64) {
 	}
 
 	// Clear scheduled ticks that were processed from the queue.
-	queue.ticks = slices.DeleteFunc(queue.ticks, func(t scheduledTick) bool {
-		return t.t <= tick
-	})
-	maps.DeleteFunc(queue.furthestTicks, func(index scheduledTickIndex, t int64) bool {
-		return t <= tick
-	})
+	for _, t := range queue.due {
+		index := scheduledTickIndex{pos: t.pos, hash: t.bhash}
+		if queue.furthestTicks[index] <= tick {
+			delete(queue.furthestTicks, index)
+		}
+	}
+	clear(queue.due)
+	queue.due = queue.due[:0]
 }
 
 // schedule schedules a block update at the position passed for the block type
@@ -344,7 +405,15 @@ func (queue *scheduledTickQueue) schedule(br BlockRegistry, pos cube.Pos, b Bloc
 		return
 	}
 	queue.furthestTicks[index] = resTick
-	queue.ticks = append(queue.ticks, scheduledTick{pos: pos, t: resTick, b: b, bhash: index.hash})
+	queue.push(scheduledTick{pos: pos, t: resTick, b: b, bhash: index.hash})
+}
+
+// push adds a scheduled tick to the queue, ordered after all ticks added
+// before it.
+func (queue *scheduledTickQueue) push(t scheduledTick) {
+	t.order = queue.nextOrder
+	queue.nextOrder++
+	queue.ticks.push(t)
 }
 
 // retarget moves the ticks scheduled at pos for from over to to, for a block whose state changed
@@ -356,41 +425,72 @@ func (queue *scheduledTickQueue) retarget(br BlockRegistry, pos cube.Pos, from, 
 		return
 	}
 	index := scheduledTickIndex{pos: pos, hash: br.BlockHash(to)}
-	for i, t := range queue.ticks {
-		if t.pos == pos && t.bhash == old.hash {
-			queue.ticks[i].b, queue.ticks[i].bhash = to, index.hash
+	// Loading a chunk while processing ticks may retarget those still due.
+	for _, ticks := range [][]scheduledTick{queue.ticks, queue.due} {
+		for i, t := range ticks {
+			if t.pos == pos && t.bhash == old.hash {
+				ticks[i].b, ticks[i].bhash = to, index.hash
+			}
 		}
 	}
 	delete(queue.furthestTicks, old)
 	queue.furthestTicks[index] = max(queue.furthestTicks[index], furthest)
 }
 
-// fromChunk returns all scheduled ticks positioned within a ChunkPos.
+// fromChunk returns all scheduled ticks positioned within a ChunkPos, in the
+// order in which they were scheduled.
 func (queue *scheduledTickQueue) fromChunk(pos ChunkPos) []scheduledTick {
-	m := make([]scheduledTick, 0, 8)
+	var m []scheduledTick
 	for _, t := range queue.ticks {
 		if pos == chunkPosFromBlockPos(t.pos) {
 			m = append(m, t)
 		}
 	}
+	sortScheduledTicks(m)
 	return m
+}
+
+// byChunk returns the result of fromChunk for every ChunkPos with scheduled
+// ticks.
+func (queue *scheduledTickQueue) byChunk() map[ChunkPos][]scheduledTick {
+	if len(queue.ticks) == 0 {
+		return nil
+	}
+	m := make(map[ChunkPos][]scheduledTick)
+	for _, t := range queue.ticks {
+		pos := chunkPosFromBlockPos(t.pos)
+		m[pos] = append(m[pos], t)
+	}
+	for _, ticks := range m {
+		sortScheduledTicks(ticks)
+	}
+	return m
+}
+
+// sortScheduledTicks sorts ticks by the order in which they were scheduled.
+func sortScheduledTicks(ticks []scheduledTick) {
+	slices.SortFunc(ticks, func(a, b scheduledTick) int {
+		return cmp.Compare(a.order, b.order)
+	})
 }
 
 // removeChunk removes all scheduled ticks positioned within a ChunkPos.
 func (queue *scheduledTickQueue) removeChunk(pos ChunkPos) {
-	queue.ticks = slices.DeleteFunc(queue.ticks, func(tick scheduledTick) bool {
-		return chunkPosFromBlockPos(tick.pos) == pos
+	queue.ticks = slices.DeleteFunc(queue.ticks, func(t scheduledTick) bool {
+		if chunkPosFromBlockPos(t.pos) != pos {
+			return false
+		}
+		delete(queue.furthestTicks, scheduledTickIndex{pos: t.pos, hash: t.bhash})
+		return true
 	})
-	maps.DeleteFunc(queue.furthestTicks, func(index scheduledTickIndex, _ int64) bool {
-		return chunkPosFromBlockPos(index.pos) == pos
-	})
+	queue.ticks.init()
 }
 
 // add adds a slice of scheduled ticks to the queue. It assumes no duplicate
 // ticks are present in the slice.
 func (queue *scheduledTickQueue) add(ticks []scheduledTick) {
-	queue.ticks = append(queue.ticks, ticks...)
 	for _, t := range ticks {
+		queue.push(t)
 		index := scheduledTickIndex{pos: t.pos, hash: t.bhash}
 		if existing, ok := queue.furthestTicks[index]; ok {
 			queue.furthestTicks[index] = max(existing, t.t)
