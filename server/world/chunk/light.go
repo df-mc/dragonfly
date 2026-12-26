@@ -7,7 +7,7 @@ import "github.com/df-mc/dragonfly/server/block/cube"
 func (a *lightArea) insertBlockLightNodes(queue *lightQueue) {
 	a.iterSubChunks(a.anyLightBlocks, func(pos cube.Pos) {
 		if level := a.highest(pos, a.br.LightBlock); level > 0 {
-			queue.push(node(pos, level, BlockLight))
+			a.raise(queue, pos, level, BlockLight)
 		}
 	})
 }
@@ -27,26 +27,18 @@ func (a *lightArea) anyLightBlocks(sub *SubChunk) bool {
 // insertSkyLightNodes iterates over the chunk and inserts a light node anywhere at the highest block in the
 // chunk. In addition, any skylight above those nodes will be set to 15.
 func (a *lightArea) insertSkyLightNodes(queue *lightQueue) {
-	a.iterHeightmap(func(x, z int, height, highestNeighbour, highestY, lowestY int) {
+	a.iterHeightmap(func(x, z int, height, highestNeighbour, highestY int) {
 		pos := cube.Pos{x, height, z}
 		if height <= a.r.Max() {
 			// Only set light if we're not at the top of the world.
 			a.setLight(pos, SkyLight, 15)
-
-			if pos[1] > lowestY {
-				if level := a.highest(pos.Sub(cube.Pos{0, 1}), a.br.FilteringBlock); level != 15 && level != 0 {
-					// If we hit a block like water or leaves (something that diffuses but does not block light), we
-					// need a node above this block regardless of the neighbours.
-					queue.push(node(pos, 15, SkyLight))
-				}
-			}
 		}
 		for y := pos[1]; y < highestY; y++ {
 			// We can do a bit of an optimisation here: We don't need to insert nodes if the neighbours are
 			// lower than the current one, on the same Y level, or one level higher, because light in
 			// this column can't spread below that anyway.
 			if pos[1]++; pos[1] < highestNeighbour {
-				queue.push(node(pos, 15, SkyLight))
+				a.raise(queue, pos, 15, SkyLight)
 				continue
 			}
 			// Fill the rest with full skylight.
@@ -58,31 +50,25 @@ func (a *lightArea) insertSkyLightNodes(queue *lightQueue) {
 // insertLightSpreadingNodes inserts light nodes into the node queue passed which, when propagated, will
 // spread into the neighbouring chunks.
 func (a *lightArea) insertLightSpreadingNodes(queue *lightQueue, lt light) {
-	a.iterEdges(a.nodesNeeded(lt), func(pa, pb cube.Pos) {
+	a.iterEdges(lt, func(pa, pb cube.Pos) {
 		la, lb := a.light(pa, lt), a.light(pb, lt)
-		if la == lb || la-1 == lb || lb-1 == la {
-			// No chance for this to spread. Don't check for the highest filtering blocks on the side.
-			return
+		if la < lb {
+			// Light can only spread from the brighter side to the darker side.
+			pb, la, lb = pa, lb, la
 		}
 		if filter := a.highest(pb, a.br.FilteringBlock) + 1; la > filter && la-filter > lb {
-			queue.push(node(pb, la-filter, lt))
-		} else if filter = a.highest(pa, a.br.FilteringBlock) + 1; lb > filter && lb-filter > la {
-			queue.push(node(pa, lb-filter, lt))
+			a.raise(queue, pb, la-filter, lt)
 		}
 	})
 }
 
-// nodesNeeded checks if any light nodes of a specific light type are needed between two neighbouring SubChunks when
-// spreading light between them.
-func (a *lightArea) nodesNeeded(lt light) func(sa, sb *SubChunk) bool {
-	if lt == SkyLight {
-		return func(sa, sb *SubChunk) bool {
-			return &sa.skyLight[0] != &sb.skyLight[0]
-		}
-	}
-	return func(sa, sb *SubChunk) bool {
-		// Don't add nodes if both sub chunks are either both fully filled with light or have no light at all.
-		return &sa.blockLight[0] != &sb.blockLight[0]
+// raise sets the light at a cube.Pos to a higher level and queues a node to spread it to the neighbours. Setting the
+// light right away prevents the same position from being queued by several neighbours.
+func (a *lightArea) raise(queue *lightQueue, pos cube.Pos, level uint8, lt light) {
+	a.setLight(pos, lt, level)
+	if level > 1 {
+		// Every neighbour attenuates light by at least one, so a level of one cannot spread any further.
+		queue.push(a.node(pos, level, lt))
 	}
 }
 
@@ -93,22 +79,19 @@ func (a *lightArea) propagate(queue *lightQueue) {
 	if !ok {
 		return
 	}
-	if a.light(n.pos, n.lt) >= n.level {
-		return
-	}
-	a.setLight(n.pos, n.lt, n.level)
-	if n.level == 1 {
-		// Every neighbour attenuates light by at least one, so none can be lit further.
+	pos, level, lt := a.unpack(n)
+	if a.light(pos, lt) > level {
+		// The light was raised again after this node was queued, so a node with a higher level was queued too.
 		return
 	}
 
-	x, y, z := n.pos[0], n.pos[1], n.pos[2]
-	a.propagateNeighbour(queue, n.lt, n.level, x+1, y, z)
-	a.propagateNeighbour(queue, n.lt, n.level, x-1, y, z)
-	a.propagateNeighbour(queue, n.lt, n.level, x, y+1, z)
-	a.propagateNeighbour(queue, n.lt, n.level, x, y-1, z)
-	a.propagateNeighbour(queue, n.lt, n.level, x, y, z+1)
-	a.propagateNeighbour(queue, n.lt, n.level, x, y, z-1)
+	x, y, z := pos[0], pos[1], pos[2]
+	a.propagateNeighbour(queue, lt, level, x+1, y, z)
+	a.propagateNeighbour(queue, lt, level, x-1, y, z)
+	a.propagateNeighbour(queue, lt, level, x, y+1, z)
+	a.propagateNeighbour(queue, lt, level, x, y-1, z)
+	a.propagateNeighbour(queue, lt, level, x, y, z+1)
+	a.propagateNeighbour(queue, lt, level, x, y, z-1)
 }
 
 func (a *lightArea) propagateNeighbour(queue *lightQueue, lt light, level uint8, x, y, z int) {
@@ -116,20 +99,46 @@ func (a *lightArea) propagateNeighbour(queue *lightQueue, lt light, level uint8,
 		return
 	}
 	pos := cube.Pos{x, y, z}
-	filter := a.highest(pos, a.br.FilteringBlock) + 1
-	if level > filter && a.light(pos, lt) < level-filter {
-		queue.push(node(pos, level-filter, lt))
+	current := a.light(pos, lt)
+	if current+1 >= level {
+		// Light is attenuated by at least one, so skip the more expensive block lookup.
+		return
+	}
+	if filter := a.highest(pos, a.br.FilteringBlock) + 1; level > filter && current < level-filter {
+		a.raise(queue, pos, level-filter, lt)
 	}
 }
 
-// lightNode is a node pushed to the queue which is used to propagate light.
-type lightNode struct {
-	pos   cube.Pos
-	lt    light
-	level uint8
-}
+// lightNode is a light level to spread from a position. From the lowest bit up, it holds the level (4 bits), a flag set
+// for sky light (1 bit) and the X (20 bits), Z (20 bits) and Y (19 bits) offsets in the lightArea.
+type lightNode uint64
+
+const (
+	lightNodeSky    = 1 << 4
+	lightNodeXShift = 5
+	lightNodeZShift = 25
+	lightNodeYShift = 45
+	lightNodeXZMask = 1<<20 - 1
+)
 
 // node creates a new lightNode using the position, level and light type passed.
-func node(pos cube.Pos, level uint8, lt light) lightNode {
-	return lightNode{pos: pos, level: level, lt: lt}
+func (a *lightArea) node(pos cube.Pos, level uint8, lt light) lightNode {
+	x, y, z := lightNode(pos[0]-a.baseX), lightNode(pos[1]-a.r[0]), lightNode(pos[2]-a.baseZ)
+	// Mask the level, so that a BlockRegistry returning one above 15 cannot change the light type.
+	n := y<<lightNodeYShift | z<<lightNodeZShift | x<<lightNodeXShift | lightNode(level&0xf)
+	if lt == SkyLight {
+		n |= lightNodeSky
+	}
+	return n
+}
+
+// unpack returns the position, level and light type that the lightNode was created with.
+func (a *lightArea) unpack(n lightNode) (pos cube.Pos, level uint8, lt light) {
+	lt = BlockLight
+	if n&lightNodeSky != 0 {
+		lt = SkyLight
+	}
+	// Shift before converting to int, which may only be 32 bits wide.
+	x, y, z := int(n>>lightNodeXShift&lightNodeXZMask), int(n>>lightNodeYShift), int(n>>lightNodeZShift&lightNodeXZMask)
+	return cube.Pos{x + a.baseX, y + a.r[0], z + a.baseZ}, uint8(n & 0xf), lt
 }

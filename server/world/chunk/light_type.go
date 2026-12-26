@@ -12,6 +12,7 @@ type (
 	light interface {
 		light(sub *SubChunk, x, y, z uint8) uint8
 		setLight(sub *SubChunk, x, y, z, v uint8)
+		levels(sub *SubChunk) []uint8
 	}
 	skyLight   struct{}
 	blockLight struct{}
@@ -19,5 +20,7 @@ type (
 
 func (skyLight) light(sub *SubChunk, x, y, z uint8) uint8   { return sub.SkyLight(x, y, z) }
 func (skyLight) setLight(sub *SubChunk, x, y, z, v uint8)   { sub.SetSkyLight(x, y, z, v) }
+func (skyLight) levels(sub *SubChunk) []uint8               { return sub.skyLight }
 func (blockLight) light(sub *SubChunk, x, y, z uint8) uint8 { return sub.BlockLight(x, y, z) }
 func (blockLight) setLight(sub *SubChunk, x, y, z, v uint8) { sub.SetBlockLight(x, y, z, v) }
+func (blockLight) levels(sub *SubChunk) []uint8             { return sub.blockLight }
