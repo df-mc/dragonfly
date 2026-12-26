@@ -2,6 +2,8 @@ package chat
 
 import (
 	"github.com/google/uuid"
+	"maps"
+	"slices"
 	"sync"
 )
 
@@ -32,9 +34,7 @@ func (chat *Chat) Write(p []byte) (n int, err error) {
 
 // WriteString writes a string s to the chat.
 func (chat *Chat) WriteString(s string) (n int, err error) {
-	chat.m.Lock()
-	defer chat.m.Unlock()
-	for _, subscriber := range chat.subscribers {
+	for _, subscriber := range chat.snapshot() {
 		subscriber.Message(s)
 	}
 	return len(s), nil
@@ -45,15 +45,21 @@ func (chat *Chat) WriteString(s string) (n int, err error) {
 // of subscribers if they implement Translator. Subscribers that do not
 // implement Translator have the fallback message sent.
 func (chat *Chat) Writet(t Translation, a ...any) {
-	chat.m.Lock()
-	defer chat.m.Unlock()
-	for _, subscriber := range chat.subscribers {
+	for _, subscriber := range chat.snapshot() {
 		if translator, ok := subscriber.(Translator); ok {
 			translator.Messaget(t, a...)
 			continue
 		}
 		subscriber.Message(t.F(a...).String())
 	}
+}
+
+// snapshot returns the current subscribers, so that they can be sent messages
+// without holding chat.m: a Subscriber may call methods on the Chat.
+func (chat *Chat) snapshot() []Subscriber {
+	chat.m.Lock()
+	defer chat.m.Unlock()
+	return slices.Collect(maps.Values(chat.subscribers))
 }
 
 // Subscribe adds a subscriber to the chat, sending it every message written to

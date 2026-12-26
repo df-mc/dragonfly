@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"unsafe"
 )
 
 // Inventory represents an inventory containing items. These inventories may be carried by entities or may be
@@ -296,10 +297,18 @@ func (inv *Inventory) ContainsItemFunc(n int, comparable func(stack item.Stack) 
 
 // Merge merges two inventories into one. The function passed is called for every slot change in the new inventory.
 func (inv *Inventory) Merge(inv2 *Inventory, f func(int, item.Stack, item.Stack)) *Inventory {
-	inv.mu.RLock()
-	defer inv.mu.RUnlock()
-	inv2.mu.RLock()
-	defer inv2.mu.RUnlock()
+	// Lock in a fixed order, and only once if both are the same inventory: a
+	// read lock blocks on waiting writers, so anything else can deadlock.
+	first, second := inv, inv2
+	if uintptr(unsafe.Pointer(first)) > uintptr(unsafe.Pointer(second)) {
+		first, second = second, first
+	}
+	first.mu.RLock()
+	defer first.mu.RUnlock()
+	if first != second {
+		second.mu.RLock()
+		defer second.mu.RUnlock()
+	}
 
 	n := New(len(inv.slots)+len(inv2.slots), f)
 	n.slots = make([]item.Stack, 0, len(inv.slots)+len(inv2.slots))
@@ -365,8 +374,8 @@ func (inv *Inventory) Handler() Handler {
 	return inv.h
 }
 
-// setItem sets an item to a specific slot and overwrites the existing item. It calls the function which is
-// called for every item change and does so without locking the inventory.
+// setItem sets an item to a specific slot and overwrites the existing item. The inventory must be locked. The
+// function returned calls the SlotFunc and must be called after unlocking the inventory.
 func (inv *Inventory) setItem(slot int, it item.Stack) func() {
 	if !inv.validator(it, slot) {
 		return func() {}
@@ -376,8 +385,9 @@ func (inv *Inventory) setItem(slot int, it item.Stack) func() {
 	}
 	before := inv.slots[slot]
 	inv.slots[slot] = it
+	f := inv.f
 	return func() {
-		inv.f(slot, before, it)
+		f(slot, before, it)
 	}
 }
 

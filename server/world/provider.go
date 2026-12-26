@@ -16,7 +16,8 @@ type Provider interface {
 	io.Closer
 	// Settings loads the settings for a World and returns them.
 	Settings() *Settings
-	// SaveSettings saves the settings of a World.
+	// SaveSettings saves the settings of a World. Other Worlds may share the
+	// Settings, so they must be locked while they are read.
 	SaveSettings(*Settings)
 
 	// LoadPlayerSpawnPosition loads the player spawn point if found, otherwise an error will be returned.

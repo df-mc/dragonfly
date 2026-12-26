@@ -422,6 +422,11 @@ func (ntx normalTransaction) Run(w *World) {
 	close(ntx.c)
 }
 
+// fail closes ntx.c without calling ntx.f.
+func (ntx normalTransaction) fail() {
+	close(ntx.c)
+}
+
 // weakTransaction is a transaction that may be cancelled by its validity
 // predicate before the transaction is run.
 type weakTransaction struct {

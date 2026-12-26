@@ -146,6 +146,76 @@ func TestSynchronousAdvanceTickTicksViewerlessBlockEntities(t *testing.T) {
 	}
 }
 
+// The Provider must stay open until every World sharing it closed, regardless
+// of the order in which they close.
+func TestProviderClosedByLastWorld(t *testing.T) {
+	p := &closeCountProvider{NopProvider: NopProvider{Set: defaultSettings()}}
+	first, second := Config{Provider: p}.New(), Config{Provider: p, Dim: Nether}.New()
+
+	_ = first.Close()
+	if n := p.closes.Load(); n != 0 {
+		t.Fatalf("provider closed %v times while a world still used it", n)
+	}
+	_ = second.Close()
+	if n := p.closes.Load(); n != 1 {
+		t.Fatalf("provider closed %v times after all worlds closed, want 1", n)
+	}
+}
+
+// Viewers must be able to read the World's settings when notified.
+func TestStopTimeDoesNotHoldSettingsForViewers(t *testing.T) {
+	w := Config{Synchronous: true}.New()
+	defer w.Close()
+	NewLoader(1, w, timeCycleViewer{w: w})
+
+	done := make(chan struct{})
+	go func() {
+		w.StopTime()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("StopTime deadlocked with a viewer reading the time cycle")
+	}
+}
+
+// The weather may be stopped from any goroutine, unlike the World's own random
+// source, which belongs to its owner.
+func TestStopWeatherDuringTransaction(t *testing.T) {
+	w := New()
+	defer w.Close()
+
+	tx := w.exec(func(tx *Tx) {
+		for range 1000 {
+			tx.World().r.IntN(10)
+		}
+	})
+	for range 1000 {
+		w.StartThundering(time.Minute)
+		w.StopThundering()
+		w.StopRaining()
+	}
+	<-tx
+}
+
+type closeCountProvider struct {
+	NopProvider
+	closes atomic.Int32
+}
+
+func (p *closeCountProvider) Close() error {
+	p.closes.Add(1)
+	return nil
+}
+
+type timeCycleViewer struct {
+	NopViewer
+	w *World
+}
+
+func (v timeCycleViewer) ViewTimeCycle(bool) { v.w.TimeCycle() }
+
 type testEntityConfig struct{}
 
 func (testEntityConfig) Apply(*EntityData) {}

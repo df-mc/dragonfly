@@ -55,8 +55,9 @@ type World struct {
 
 	weather
 
-	// closeStarted closes as soon as World.Close begins, before the close
-	// transaction runs; closing closes once the world stops ticking.
+	// closeStarted closes as soon as World.Close begins, stopping ticks and
+	// automatic saves before the close transaction runs; closing closes once
+	// that transaction and the entity work it scheduled are done.
 	closeStarted chan struct{}
 	closing      chan struct{}
 	running      sync.WaitGroup
@@ -90,6 +91,8 @@ type World struct {
 // Its Run method is called when the transaction is taken out of the queue.
 type transaction interface {
 	Run(w *World)
+	// fail releases anything waiting for a transaction that will never run.
+	fail()
 }
 
 // New creates a new initialised world. The world may be used right away, but
@@ -147,6 +150,15 @@ func (w *World) exec(f execFunc) <-chan struct{} {
 	return c
 }
 
+// call runs f on the World and waits for it to finish. It returns without
+// running f if the World is closed.
+func (w *World) call(f execFunc) {
+	_, _ = Call(context.Background(), w, func(tx *Tx) (struct{}, error) {
+		f(tx)
+		return struct{}{}, nil
+	})
+}
+
 func (w *World) weakExec(valid func() bool, cond *sync.Cond, f execFunc, allowClosed bool) <-chan bool {
 	c := make(chan bool, 1)
 	if w.conf.Synchronous {
@@ -165,7 +177,9 @@ func (w *World) weakExec(valid func() bool, cond *sync.Cond, f execFunc, allowCl
 		return c
 	}
 	w.scheduleMu.Lock()
-	if w.closed.Load() && !w.closeAcceptingEntityTasks.Load() && !allowClosed {
+	if w.closed.Load() && !allowClosed {
+		// close only drains entity work that it tracks. Anything else could end
+		// up behind the close transaction.
 		w.scheduleMu.Unlock()
 		c <- false
 		return c
@@ -192,14 +206,27 @@ func (w *World) weakExec(valid func() bool, cond *sync.Cond, f execFunc, allowCl
 }
 
 // handleTransactions continuously reads transactions from the queue and runs
-// them.
+// them, until the queue is closed.
 func (w *World) handleTransactions() {
 	for {
 		select {
 		case tx := <-w.queue:
 			tx.Run(w)
 		case <-w.queueClosing:
+			w.failQueued()
 			w.queueing.Done()
+			return
+		}
+	}
+}
+
+// failQueued fails all transactions left in the queue.
+func (w *World) failQueued() {
+	for {
+		select {
+		case tx := <-w.queue:
+			tx.fail()
+		default:
 			return
 		}
 	}
@@ -807,8 +834,9 @@ func (w *World) enableTimeCycle(v bool) {
 		return
 	}
 	w.set.Lock()
-	defer w.set.Unlock()
 	w.set.TimeCycle = v
+	w.set.Unlock()
+
 	viewers, _ := w.allViewers()
 	for _, viewer := range viewers {
 		viewer.ViewTimeCycle(v)
@@ -1185,9 +1213,10 @@ func (w *World) PortalDestination(dim Dimension) *World {
 	return w
 }
 
-// Save saves the World to the provider.
+// Save saves the World to the provider. It does nothing once the World starts
+// closing, because Close saves the World itself.
 func (w *World) Save() {
-	<-w.exec(w.save(w.saveChunk))
+	w.call(w.save(w.saveChunk))
 }
 
 // save saves all loaded chunks to the World's provider.
@@ -1246,6 +1275,9 @@ func (w *World) close() {
 	close(w.closeStarted)
 	w.scheduleMu.Unlock()
 
+	// A tick or automatic save after the close transaction could load chunks
+	// again that were already saved and closed.
+	w.running.Wait()
 	w.scheduling.Wait()
 	w.scheduleMu.Lock()
 	w.closeAcceptingEntityTasks.Store(true)
@@ -1266,13 +1298,13 @@ func (w *World) close() {
 	w.scheduling.Wait()
 
 	close(w.closing)
-	w.running.Wait()
 	w.chunkWorkers.wg.Wait()
 
 	close(w.queueClosing)
 	w.queueing.Wait()
 
-	if w.set.ref.Add(-1); !w.advance {
+	if w.set.ref.Add(-1) != 0 {
+		// Another World still uses the Provider.
 		return
 	}
 	w.conf.Log.Debug("Closing provider...")
@@ -1540,7 +1572,7 @@ func (w *World) autoSave() {
 			<-w.exec(w.closeUnusedChunks)
 		case <-save.C:
 			w.Save()
-		case <-w.closing:
+		case <-w.closeStarted:
 			w.running.Done()
 			return
 		}

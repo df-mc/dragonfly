@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -301,6 +302,175 @@ func TestEntityDoBlockedBeforeWorldCloseFailsPromptly(t *testing.T) {
 		t.Fatalf("expected ErrWorldClosed, got %v", err)
 	}
 }
+
+// Entity work from before the close must not run behind the close transaction.
+func TestEntityDoReleasedDuringHandleCloseDoesNotRun(t *testing.T) {
+	w := New()
+	h := NewEntity(closeSchedulingEntityType{}, closeSchedulingEntityConfig{})
+	<-w.exec(func(tx *Tx) { tx.AddEntity(h) })
+
+	h.cond.L.Lock()
+	h.weakTxActive = true
+	h.cond.L.Unlock()
+	task := h.Do(func(*Tx, Entity) {
+		t.Error("entity task ran after world close")
+	})
+	w.Handle(closeFuncHandler{f: func(*Tx) {
+		h.cond.L.Lock()
+		h.weakTxActive = false
+		h.cond.Broadcast()
+		h.cond.L.Unlock()
+		select {
+		case <-task.Done():
+		case <-time.After(100 * time.Millisecond):
+		}
+	}})
+	if err := w.Close(); err != nil {
+		t.Fatalf("close world: %v", err)
+	}
+	if err := task.Wait(testContext(t)); !errors.Is(err, ErrWorldClosed) {
+		t.Fatalf("expected ErrWorldClosed, got %v", err)
+	}
+}
+
+// Transactions still queued when the queue closes must release their waiters.
+func TestHandleTransactionsReleasesQueuedOnClose(t *testing.T) {
+	const n = 32
+	w := &World{queue: make(chan transaction, n*3), queueClosing: make(chan struct{})}
+	cond := sync.NewCond(&sync.Mutex{})
+
+	var normal []chan struct{}
+	var weak []chan bool
+	var tasks []*Task
+	for range n {
+		ntx := normalTransaction{c: make(chan struct{}), f: func(*Tx) {}}
+		wtx := weakTransaction{c: make(chan bool, 1), f: func(*Tx) {}, cond: cond}
+		st := scheduledTransaction{task: newTask(), f: func(*Tx) error { return nil }}
+		w.queue <- ntx
+		w.queue <- wtx
+		w.queue <- st
+		normal, weak, tasks = append(normal, ntx.c), append(weak, wtx.c), append(tasks, st.task)
+	}
+	close(w.queueClosing)
+	w.queueing.Add(1)
+	w.handleTransactions()
+
+	for i := range n {
+		select {
+		case <-normal[i]:
+		default:
+			t.Fatalf("normal transaction %v was not released", i)
+		}
+		if len(weak[i]) == 0 {
+			t.Fatalf("weak transaction %v was not released", i)
+		}
+		select {
+		case <-tasks[i].Done():
+		default:
+			t.Fatalf("scheduled task %v was not completed", i)
+		}
+	}
+}
+
+func TestSaveAndAdvanceTickReturnWhenWorldCloses(t *testing.T) {
+	w := New()
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	for _, f := range []func(){w.Save, w.AdvanceTick} {
+		wg.Go(func() {
+			for !w.closed.Load() {
+				f()
+			}
+			_ = w.Close()
+			f()
+		})
+	}
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	_ = w.Close()
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Save or AdvanceTick did not return after the world closed")
+	}
+}
+
+// A tick after the close transaction could load closed chunks again.
+func TestWorldDoesNotTickAfterHandleClose(t *testing.T) {
+	w := New()
+	// Worlds without viewers do not tick.
+	NewLoader(1, w, NopViewer{})
+
+	var tick int64
+	w.Handle(closeFuncHandler{f: func(tx *Tx) {
+		// Leave enough time for the ticker to fire.
+		time.Sleep(150 * time.Millisecond)
+		tick = tx.CurrentTick()
+	}})
+	_ = w.Close()
+
+	w.set.Lock()
+	defer w.set.Unlock()
+	if w.set.CurrentTick != tick {
+		t.Fatalf("world ticked after HandleClose: tick = %v, want %v", w.set.CurrentTick, tick)
+	}
+}
+
+// A delayed task created before the entity enters a world must notice that
+// world closing, rather than waiting for its full delay.
+func TestEntityDoAfterBeforeAddEntityFailsOnWorldClose(t *testing.T) {
+	w := New()
+	h := NewEntity(closeSchedulingEntityType{}, closeSchedulingEntityConfig{})
+	task := h.DoAfter(time.Hour, func(*Tx, Entity) {})
+	defer task.Cancel()
+
+	waiting := func() bool {
+		h.cond.L.Lock()
+		defer h.cond.L.Unlock()
+		return h.worldChanged != nil
+	}
+	for !waiting() {
+		time.Sleep(time.Millisecond)
+	}
+	<-w.exec(func(tx *Tx) { tx.AddEntity(h) })
+	_ = w.Close()
+
+	if err := task.Wait(testContext(t)); !errors.Is(err, ErrWorldClosed) {
+		t.Fatalf("expected ErrWorldClosed, got %v", err)
+	}
+}
+
+// Transactions of one world may look up entities that move between others.
+func TestEntityLookupDuringWorldChange(t *testing.T) {
+	a, b := New(), New()
+	defer a.Close()
+	defer b.Close()
+
+	h := NewEntity(taskTestEntityType{}, taskTestEntityConfig{})
+	lookup := a.exec(func(tx *Tx) {
+		for range 1000 {
+			if _, ok := h.Entity(tx); ok {
+				t.Error("entity found in a world it never entered")
+			}
+		}
+	})
+	<-b.exec(func(tx *Tx) {
+		for range 1000 {
+			tx.RemoveEntity(tx.AddEntity(h))
+		}
+	})
+	<-lookup
+}
+
+type closeFuncHandler struct {
+	NopHandler
+	f func(*Tx)
+}
+
+func (h closeFuncHandler) HandleClose(tx *Tx) { h.f(tx) }
 
 type taskTestEntityConfig struct{}
 

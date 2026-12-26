@@ -29,3 +29,17 @@ type Container interface {
 	Inventory(tx *world.Tx, pos cube.Pos) *inventory.Inventory
 	ContainerSize() int
 }
+
+// slotChange is a change to a slot of a container's inventory, collected while the container is locked so that it may
+// be applied after unlocking it: the SlotFunc of the inventory locks the container too.
+type slotChange struct {
+	slot int
+	it   item.Stack
+}
+
+// applySlotChanges sets the items of all changes passed in inv.
+func applySlotChanges(inv *inventory.Inventory, changes []slotChange) {
+	for _, c := range changes {
+		_ = inv.SetItem(c.slot, c.it)
+	}
+}

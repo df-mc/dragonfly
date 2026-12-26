@@ -25,7 +25,7 @@ func (t ticker) tickLoop(w *World) {
 		select {
 		case <-tc.C:
 			<-w.exec(t.tick)
-		case <-w.closing:
+		case <-w.closeStarted:
 			// World is being closed: Stop ticking and get rid of a task.
 			w.running.Done()
 			return
@@ -36,9 +36,10 @@ func (t ticker) tickLoop(w *World) {
 // AdvanceTick advances the World by a single tick. It is generally only useful
 // for Worlds created with Config.Synchronous set: other Worlds tick
 // automatically 20 times per second. Synchronous Worlds tick loaded chunks
-// even when no viewers are present.
+// even when no viewers are present. AdvanceTick does nothing once the World
+// starts closing.
 func (w *World) AdvanceTick() {
-	<-w.exec(ticker{}.tick)
+	w.call(ticker{}.tick)
 }
 
 // tick performs a tick on the World and updates the time, weather, blocks and
@@ -51,7 +52,14 @@ func (t ticker) tick(tx *Tx) {
 	if s := w.set.Spawn; s[1] > tx.Range()[1] && w.Dimension() == Overworld {
 		// Vanilla will set the spawn position's Y value to max to indicate that
 		// the player should spawn at the highest position in the world.
-		w.set.Spawn[1] = tx.highestObstructingBlock(s[0], s[2]) + 1
+		// Finding it may load a chunk, so the settings must not be locked: the
+		// Provider locks them while holding its own locks.
+		w.set.Unlock()
+		y := tx.highestObstructingBlock(s[0], s[2]) + 1
+		w.set.Lock()
+		if w.set.Spawn == s {
+			w.set.Spawn[1] = y
+		}
 	}
 	if len(viewers) == 0 && w.set.CurrentTick != 0 && !w.conf.Synchronous {
 		// Don't continue ticking if no viewers are in the world. Synchronous
