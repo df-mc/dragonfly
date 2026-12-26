@@ -15,7 +15,7 @@ var full = cube.Box(0, 0, 0, 1, 1, 1)
 // fullBBoxes is the slice shared by all models with a single BBox that occupies a full block.
 var fullBBoxes = []cube.BBox{full}
 
-// BBox returns a physics.BBox spanning a full block.
+// BBox returns a physics.BBox spanning a full block. The slice returned must not be modified.
 func (Solid) BBox(cube.Pos, world.BlockSource) []cube.BBox {
 	return fullBBoxes
 }

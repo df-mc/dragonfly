@@ -11,7 +11,7 @@ type TilledGrass struct{}
 // tilledGrassBBoxes is the slice shared by all tilled grass.
 var tilledGrassBBoxes = []cube.BBox{full.ExtendTowards(cube.FaceUp, -0.0625)}
 
-// BBox returns a physics.BBox that spans an entire block.
+// BBox returns a physics.BBox that spans an entire block. The slice returned must not be modified.
 func (TilledGrass) BBox(cube.Pos, world.BlockSource) []cube.BBox {
 	return tilledGrassBBoxes
 }

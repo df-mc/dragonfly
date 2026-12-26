@@ -20,7 +20,7 @@ var (
 )
 
 // BBox returns either a physics.BBox spanning a full block or a half block in the top/bottom part of the block,
-// depending on the Double and Top fields.
+// depending on the Double and Top fields. The slice returned must not be modified.
 func (s Slab) BBox(cube.Pos, world.BlockSource) []cube.BBox {
 	if s.Double {
 		return fullBBoxes
