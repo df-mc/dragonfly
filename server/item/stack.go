@@ -33,14 +33,18 @@ type Stack struct {
 	enchantments map[EnchantmentType]Enchantment
 }
 
-// NewStack returns a new stack using the item type and the count passed. NewStack panics if the count passed
-// is negative or if the item type passed is nil.
+// NewStack returns a new stack using the item type and the count passed. An empty Stack is returned if the item
+// type is air. NewStack panics if the count passed is negative or if the item type passed is nil.
 func NewStack(t world.Item, count int) Stack {
 	if count < 0 {
 		panic("cannot use negative count for item stack")
 	}
 	if t == nil {
 		panic("cannot have a stack with item type nil")
+	}
+	if name, _ := t.EncodeItem(); name == "minecraft:air" {
+		// No Stack ever holds air, so that Empty does not need to encode the item.
+		return Stack{}
 	}
 	return Stack{item: t, count: count, id: newID()}
 }
@@ -170,19 +174,15 @@ func (s Stack) AsBreakable() Stack {
 	return s
 }
 
-// Empty checks if the stack is empty (has a count of 0).
+// Empty checks if the stack is empty (has a count of 0 or holds no item).
 func (s Stack) Empty() bool {
-	if s.Count() == 0 || s.item == nil {
-		return true
-	}
-	name, _ := s.item.EncodeItem()
-	return name == "minecraft:air"
+	return s.count == 0 || s.item == nil
 }
 
 // Item returns the item that the stack holds. If the stack is considered empty (Stack.Empty()), Item will
 // always return nil.
 func (s Stack) Item() world.Item {
-	if s.Empty() || s.item == nil {
+	if s.Empty() {
 		return nil
 	}
 	return s.item
