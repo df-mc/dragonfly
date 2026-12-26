@@ -511,10 +511,23 @@ func (s *Session) background() {
 // sendChunks sends the next up to 4 chunks to the connection. What chunks are loaded depends on the connection of
 // the chunk loader and the chunks that were previously loaded.
 func (s *Session) sendChunks(tx *world.Tx, c Controllable) {
-	s.handleWorldSwitch(tx, c)
+	w, old := tx.World(), s.chunkLoader.World()
+	worldSwitched := old != nil && old != w
+	if worldSwitched {
+		s.handleWorldSwitch(w, tx, c)
+	}
+	// The chunk loader ignored any radius requested between the player entering w and the world switch above.
+	s.chunkLoader.ChangeRadius(tx, int(s.chunkRadius))
 	pos := c.Position()
 	s.chunkLoader.Move(tx, pos)
-	s.updateChunkPublisher(pos, false)
+	chunkPos := world.ChunkPos{int32(pos[0]) << 4, int32(pos[2]) << 4}
+	if s.lastChunkPos != chunkPos || worldSwitched {
+		s.lastChunkPos = chunkPos
+		s.writePacket(&packet.NetworkChunkPublisherUpdate{
+			Position: protocol.BlockPos{int32(pos[0]), int32(pos[1]), int32(pos[2])},
+			Radius:   uint32(s.chunkRadius) << 4,
+		})
+	}
 
 	s.blobMu.Lock()
 	const maxChunkTransactions = 8
@@ -526,27 +539,9 @@ func (s *Session) sendChunks(tx *world.Tx, c Controllable) {
 	s.chunkLoader.Load(tx, toLoad)
 }
 
-// updateChunkPublisher sends the area in which the client renders chunks if its centre changed or if force is true.
-func (s *Session) updateChunkPublisher(pos mgl64.Vec3, force bool) {
-	chunkPos := world.ChunkPos{int32(pos[0]) << 4, int32(pos[2]) << 4}
-	if s.lastChunkPos == chunkPos && !force {
-		return
-	}
-	s.lastChunkPos = chunkPos
-	s.writePacket(&packet.NetworkChunkPublisherUpdate{
-		Position: protocol.BlockPos{int32(pos[0]), int32(pos[1]), int32(pos[2])},
-		Radius:   uint32(s.chunkRadius) << 4,
-	})
-}
-
-// handleWorldSwitch moves the client and the chunk loader to the World of tx if the player switched worlds. It must not
-// precede every packet: it changes the loading screen ID that ServerBoundLoadingScreenHandler expects, so handling one
-// still in flight for an earlier dimension change would disconnect the player.
-func (s *Session) handleWorldSwitch(tx *world.Tx, c Controllable) {
-	w, old := tx.World(), s.chunkLoader.World()
-	if old == nil || old == w {
-		return
-	}
+// handleWorldSwitch handles the player of the Session switching worlds. Packet handlers must not call it: it changes the
+// loading screen ID expected from the client, whose response to an earlier dimension change may still be in flight.
+func (s *Session) handleWorldSwitch(w *world.World, tx *world.Tx, c Controllable) {
 	if s.conn.ClientCacheEnabled() {
 		s.blobMu.Lock()
 		s.blobs = map[uint64][]byte{}
@@ -555,12 +550,12 @@ func (s *Session) handleWorldSwitch(tx *world.Tx, c Controllable) {
 	}
 
 	dim, _ := world.DimensionID(w.Dimension())
-	if w.Dimension() != old.Dimension() {
+	same := w.Dimension() == s.chunkLoader.World().Dimension()
+	if !same {
 		s.changeDimension(int32(dim), false, c)
 	}
 	s.ViewEntityTeleport(c, c.Position())
 	s.chunkLoader.ChangeWorld(tx, w)
-	s.updateChunkPublisher(c.Position(), true)
 }
 
 // changeDimension changes the dimension of the client. If silent is set to true, the portal noise will be stopped

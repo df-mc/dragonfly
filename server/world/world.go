@@ -1326,10 +1326,17 @@ func (w *World) showWorld(viewer Viewer) {
 // be sent to the viewer. The viewer is passed separately because closing the
 // Loader clears it, possibly from the owner of another World.
 func (w *World) addViewer(tx *Tx, c *Column, loader *Loader, viewer Viewer) {
+	if slices.Contains(c.loaders, loader) {
+		return
+	}
 	c.viewers = append(c.viewers, viewer)
 	c.loaders = append(c.loaders, loader)
 
 	for _, entity := range c.Entities {
+		if !slices.Contains(c.loaders, loader) {
+			// The viewer made the Loader leave the chunk when it was shown an entity.
+			return
+		}
 		showEntity(entity.mustEntity(tx), viewer)
 	}
 }

@@ -28,7 +28,7 @@ func (s *Session) ViewChunk(pos world.ChunkPos, dim world.Dimension, blockEntiti
 // ViewSubChunks ...
 func (s *Session) ViewSubChunks(centre world.SubChunkPos, offsets []protocol.SubChunkOffset, tx *world.Tx) {
 	r := tx.Range()
-	// Until handleWorldSwitch is called, the chunk loader holds columns owned by the previous world of the player.
+	// Until sendChunks handles a world switch, the chunk loader holds columns owned by the previous world of the player.
 	switched := s.chunkLoader.World() != tx.World()
 
 	entries := make([]protocol.SubChunkEntry, 0, len(offsets))
@@ -39,11 +39,14 @@ func (s *Session) ViewSubChunks(centre world.SubChunkPos, offsets []protocol.Sub
 			entries = append(entries, protocol.SubChunkEntry{Result: protocol.SubChunkResultIndexOutOfBounds, Offset: offset})
 			continue
 		}
-		col, ok := s.chunkLoader.Chunk(world.ChunkPos{
-			centre.X() + int32(offset[0]),
-			centre.Z() + int32(offset[2]),
-		})
-		if !ok || switched {
+		var col *world.Column
+		if !switched {
+			col, _ = s.chunkLoader.Chunk(world.ChunkPos{
+				centre.X() + int32(offset[0]),
+				centre.Z() + int32(offset[2]),
+			})
+		}
+		if col == nil {
 			entries = append(entries, protocol.SubChunkEntry{Result: protocol.SubChunkResultChunkNotFound, Offset: offset})
 			continue
 		}

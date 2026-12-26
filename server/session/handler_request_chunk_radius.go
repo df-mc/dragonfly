@@ -9,7 +9,7 @@ import (
 type RequestChunkRadiusHandler struct{}
 
 // Handle ...
-func (*RequestChunkRadiusHandler) Handle(p packet.Packet, s *Session, tx *world.Tx, c Controllable) error {
+func (*RequestChunkRadiusHandler) Handle(p packet.Packet, s *Session, tx *world.Tx, _ Controllable) error {
 	pk := p.(*packet.RequestChunkRadius)
 
 	if pk.ChunkRadius > s.maxChunkRadius {
@@ -17,7 +17,6 @@ func (*RequestChunkRadiusHandler) Handle(p packet.Packet, s *Session, tx *world.
 	}
 	s.chunkRadius = pk.ChunkRadius
 
-	s.handleWorldSwitch(tx, c)
 	s.chunkLoader.ChangeRadius(tx, int(pk.ChunkRadius))
 
 	s.writePacket(&packet.ChunkRadiusUpdated{ChunkRadius: s.chunkRadius})

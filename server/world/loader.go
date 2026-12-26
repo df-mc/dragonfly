@@ -48,13 +48,19 @@ func (l *Loader) World() *World {
 // is done from the new World. The Tx passed must be a transaction of the new World. ChangeWorld does nothing if the
 // Loader was closed.
 func (l *Loader) ChangeWorld(tx *Tx, new *World) {
+	// An earlier departure from this World may not have run yet. It must not leave
+	// l in any chunk: an entity crossing from such a chunk into one that l loaded
+	// again would not be shown. Viewers called below may load chunks from new, so it
+	// must be done first.
+	new.removeLoader(tx, l)
+
 	l.mu.Lock()
 	if l.closed {
 		l.mu.Unlock()
 		return
 	}
-	old, left, viewer := l.w, l.loaded, l.viewer
-	l.loaded = make(map[ChunkPos]*Column)
+	old, left, viewer := l.w, slices.Collect(maps.Keys(l.loaded)), l.viewer
+	clear(l.loaded)
 	clear(l.pending)
 	old.removeWorldViewer(l)
 	l.world(new)
@@ -63,27 +69,22 @@ func (l *Loader) ChangeWorld(tx *Tx, new *World) {
 
 	new.showWorld(viewer)
 
-	// An earlier departure from this World may not have run yet. It must not leave
-	// l in any chunk: an entity crossing from such a chunk into one that l loaded
-	// again would not be shown.
-	new.removeLoader(tx, l)
-
 	old.Do(func(tx *Tx) {
 		if l.World() == old {
 			// The return already removed l from all chunks.
 			return
 		}
-		for pos := range left {
-			old.removeViewer(tx, pos, l)
-		}
+		l.leave(tx, left)
 	})
 }
 
 // ChangeRadius changes the maximum chunk radius of the Loader. ChangeRadius does nothing if the Loader was closed or is
 // in a different World than the Tx passed.
 func (l *Loader) ChangeRadius(tx *Tx, new int) {
+	w := tx.World()
+
 	l.mu.Lock()
-	if !l.in(tx.World()) {
+	if !l.in(w) || new == l.r {
 		l.mu.Unlock()
 		return
 	}
@@ -98,10 +99,10 @@ func (l *Loader) ChangeRadius(tx *Tx, new int) {
 // Move moves the loader to the position passed. The position is translated to a chunk position to load. Move does
 // nothing if the Loader was closed or is in a different World than the Tx passed.
 func (l *Loader) Move(tx *Tx, pos mgl64.Vec3) {
-	chunkPos := chunkPosFromVec3(pos)
+	w, chunkPos := tx.World(), chunkPosFromVec3(pos)
 
 	l.mu.Lock()
-	if !l.in(tx.World()) || chunkPos == l.pos {
+	if !l.in(w) || chunkPos == l.pos {
 		l.mu.Unlock()
 		return
 	}
@@ -156,15 +157,40 @@ func (l *Loader) viewChunk(tx *Tx, pos ChunkPos, c *Column) {
 	}
 	// l.mu must not be held here: Viewers may use the Loader or load other chunks.
 	viewer.ViewChunk(pos, w.Dimension(), c.BlockEntities, c.Chunk)
-	w.addViewer(tx, c, l, viewer)
-
-	l.mu.RLock()
-	stale := !l.in(w) || l.loaded[pos] != c
-	l.mu.RUnlock()
-	if stale {
-		// The Loader left the chunk while the Viewer was called, possibly before it was added to the chunk above.
+	if !l.chunkStale(w, pos, c) {
+		w.addViewer(tx, c, l, viewer)
+		if !l.chunkStale(w, pos, c) {
+			return
+		}
 		w.removeViewer(tx, pos, l)
 	}
+	if cur := l.World(); cur != nil && cur != w {
+		// The Viewer may have been shown the chunk at pos in cur first, which the chunk of w then replaced.
+		cur.Do(func(tx *Tx) { l.reload(tx, pos) })
+	}
+}
+
+// chunkStale checks if the Loader left chunk c of World w since recordChunk recorded it.
+func (l *Loader) chunkStale(w *World, pos ChunkPos, c *Column) bool {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	return !l.in(w) || l.loaded[pos] != c
+}
+
+// reload queues the chunk at pos to be loaded and shown to the Viewer again if it is currently loaded.
+func (l *Loader) reload(tx *Tx, pos ChunkPos) {
+	w := tx.World()
+
+	l.mu.Lock()
+	if _, ok := l.loaded[pos]; !ok || !l.in(w) {
+		l.mu.Unlock()
+		return
+	}
+	delete(l.loaded, pos)
+	l.queueLoad(pos)
+	l.mu.Unlock()
+
+	l.leave(tx, []ChunkPos{pos})
 }
 
 // recordChunk records a chunk of World w as loaded and returns the Viewer to show it to. It returns false if the chunk
@@ -201,6 +227,8 @@ func (l *Loader) Chunk(pos ChunkPos) (*Column, bool) {
 // are currently shown to it. If the Loader is in a different World than the Tx passed, this happens in the
 // background. Closing a Loader more than once has no effect.
 func (l *Loader) Close(tx *Tx) {
+	w := tx.World()
+
 	l.mu.Lock()
 	if l.closed {
 		l.mu.Unlock()
@@ -214,7 +242,7 @@ func (l *Loader) Close(tx *Tx) {
 	old.removeWorldViewer(l)
 	l.mu.Unlock()
 
-	if old == tx.World() {
+	if old == w {
 		l.leave(tx, left)
 		return
 	}

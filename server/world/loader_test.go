@@ -10,18 +10,35 @@ import (
 	"github.com/go-gl/mathgl/mgl64"
 )
 
-// loaderTestViewer calls onChunk while the first chunk is shown to it.
+// loaderTestViewer calls each of its hooks once, during the first matching call to the Viewer.
 type loaderTestViewer struct {
 	NopViewer
-	onChunk func()
+	onChunk, onEntity, onTime func()
+
+	// dim is the Dimension of the last chunk shown, entityCalls the number of times an entity was shown or hidden.
+	dim         Dimension
+	entityCalls int
 }
 
-func (v *loaderTestViewer) ViewChunk(ChunkPos, Dimension, map[cube.Pos]Block, *chunk.Chunk) {
-	if f := v.onChunk; f != nil {
-		v.onChunk = nil
+func callOnce(hook *func()) {
+	if f := *hook; f != nil {
+		*hook = nil
 		f()
 	}
 }
+
+func (v *loaderTestViewer) ViewChunk(_ ChunkPos, dim Dimension, _ map[cube.Pos]Block, _ *chunk.Chunk) {
+	callOnce(&v.onChunk)
+	v.dim = dim
+}
+
+func (v *loaderTestViewer) ViewEntity(Entity) {
+	v.entityCalls++
+	callOnce(&v.onEntity)
+}
+
+func (v *loaderTestViewer) HideEntity(Entity) { v.entityCalls++ }
+func (v *loaderTestViewer) ViewTime(int)      { callOnce(&v.onTime) }
 
 // mustRun runs f on the owner of w, failing the test if the owner is deadlocked.
 func mustRun(t *testing.T, w *World, f func(tx *Tx)) {
@@ -32,11 +49,11 @@ func mustRun(t *testing.T, w *World, f func(tx *Tx)) {
 }
 
 // waitForWorld waits until cond, called on the owner of w, returns true.
-func waitForWorld(t *testing.T, w *World, msg string, cond func() bool) {
+func waitForWorld(t *testing.T, w *World, msg string, cond func(tx *Tx) bool) {
 	t.Helper()
 	for deadline := time.Now().Add(time.Second * 5); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
 		var ok bool
-		if mustRun(t, w, func(*Tx) { ok = cond() }); ok {
+		if mustRun(t, w, func(tx *Tx) { ok = cond(tx) }); ok {
 			return
 		}
 	}
@@ -81,7 +98,7 @@ func TestLoaderUsedFromOtherWorld(t *testing.T) {
 			t.Error("closed loader entered a new world")
 		}
 	})
-	waitForWorld(t, w1, "closed loader still views its old world", func() bool {
+	waitForWorld(t, w1, "closed loader still views its old world", func(*Tx) bool {
 		return len(w1.chunkRequests) == 0 && !viewedBy(w1, l)
 	})
 }
@@ -106,7 +123,7 @@ func TestLoaderViewerReadsPendingChunk(t *testing.T) {
 		}
 		l.Load(tx, 9)
 	})
-	waitForWorld(t, w, "loader did not receive every chunk in the world exactly once", func() bool {
+	waitForWorld(t, w, "loader did not receive every chunk in the world exactly once", func(*Tx) bool {
 		for _, c := range w.chunks {
 			if len(c.loaders) != 1 {
 				return false
@@ -117,21 +134,94 @@ func TestLoaderViewerReadsPendingChunk(t *testing.T) {
 	_ = w.Close()
 }
 
-// TestLoaderClosedByViewer checks that a Loader closed while a chunk is being shown to its Viewer is not left behind in
-// that chunk.
+// TestLoaderClosedByViewer checks that a Loader closed while a chunk or entity is being shown to its Viewer is not left
+// behind in that chunk, and that its Viewer is not called for any other entity.
 func TestLoaderClosedByViewer(t *testing.T) {
-	w := New()
+	for name, hook := range map[string]func(v *loaderTestViewer) *func(){
+		"ViewChunk":  func(v *loaderTestViewer) *func() { return &v.onChunk },
+		"ViewEntity": func(v *loaderTestViewer) *func() { return &v.onEntity },
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := New()
+			v := &loaderTestViewer{}
+			l := NewLoader(0, w, v)
+			mustRun(t, w, func(tx *Tx) {
+				for range 2 {
+					tx.AddEntity(EntitySpawnOpts{}.New(taskTestEntityType{}, taskTestEntityConfig{}))
+				}
+				*hook(v) = func() {
+					l.Close(tx)
+					v.entityCalls = 0
+				}
+				l.Load(tx, 1)
+				if viewedBy(w, l) {
+					t.Error("closed loader still views the world")
+				}
+				if v.entityCalls != 0 {
+					t.Errorf("viewer of a closed loader was called for entities %v times", v.entityCalls)
+				}
+			})
+			_ = w.Close()
+		})
+	}
+}
+
+// TestLoaderUsedByViewer checks that chunks loaded by a Viewer from within a call by its Loader have the Loader
+// registered exactly once.
+func TestLoaderUsedByViewer(t *testing.T) {
+	w1, w2 := Config{Synchronous: true}.New(), Config{Synchronous: true}.New()
+	defer w1.Close()
+	defer w2.Close()
+
 	v := &loaderTestViewer{}
-	l := NewLoader(0, w, v)
-	mustRun(t, w, func(tx *Tx) {
-		tx.chunk(ChunkPos{})
-		v.onChunk = func() { l.Close(tx) }
+	l := NewLoader(0, w1, v)
+	mustRun(t, w1, func(tx *Tx) {
+		v.onChunk = func() {
+			l.Move(tx, mgl64.Vec3{1000, 0, 1000})
+			l.Move(tx, mgl64.Vec3{})
+			l.Load(tx, 1)
+		}
 		l.Load(tx, 1)
-		if viewedBy(w, l) {
-			t.Error("closed loader still views the world")
+		if n := len(w1.chunks[ChunkPos{}].loaders); n != 1 {
+			t.Errorf("loader registered %v times after reloading a chunk in ViewChunk, want 1", n)
 		}
 	})
-	_ = w.Close()
+	mustRun(t, w2, func(tx *Tx) {
+		v.onTime = func() { l.Load(tx, 1) }
+		l.ChangeWorld(tx, w2)
+		if n := len(w2.chunks[ChunkPos{}].loaders); n != 1 {
+			t.Errorf("loader registered %v times after loading a chunk in ViewTime, want 1", n)
+		}
+	})
+}
+
+// TestLoaderLateChunkAfterWorldSwitch checks that a chunk of the old World shown after the chunk at the same position in
+// the new World does not remain visible.
+func TestLoaderLateChunkAfterWorldSwitch(t *testing.T) {
+	w1, w2 := New(), Config{Dim: Nether}.New()
+	defer w1.Close()
+	defer w2.Close()
+
+	v := &loaderTestViewer{}
+	l := NewLoader(0, w1, v)
+	mustRun(t, w1, func(tx *Tx) {
+		tx.chunk(ChunkPos{})
+		v.onChunk = func() {
+			mustRun(t, w2, func(tx *Tx) {
+				tx.chunk(ChunkPos{})
+				l.ChangeWorld(tx, w2)
+				l.Load(tx, 1)
+				if v.dim != Nether {
+					t.Error("chunk of the new world was not shown")
+				}
+			})
+		}
+		l.Load(tx, 1)
+	})
+	waitForWorld(t, w2, "chunk of the old world remained visible", func(tx *Tx) bool {
+		l.Load(tx, 1)
+		return v.dim == Nether
+	})
 }
 
 // TestLoaderChunkUnloadedBeforeDelivery checks that a Loader does not receive a chunk that was unloaded after a block
@@ -152,7 +242,7 @@ func TestLoaderChunkUnloadedBeforeDelivery(t *testing.T) {
 		}
 		l.Load(tx, 1)
 	})
-	waitForWorld(t, w, "loader did not load the chunk again", func() bool {
+	waitForWorld(t, w, "loader did not load the chunk again", func(*Tx) bool {
 		c, ok := l.Chunk(ChunkPos{})
 		return ok && w.chunks[ChunkPos{}] == c
 	})
