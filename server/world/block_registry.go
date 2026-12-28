@@ -1,12 +1,12 @@
 package world
 
 import (
+	"cmp"
 	"fmt"
 	"maps"
 	"math"
 	"math/bits"
 	"slices"
-	"sort"
 	"sync"
 
 	"github.com/brentp/intintmap"
@@ -340,21 +340,22 @@ func (br *BasicBlockRegistry) Finalize() {
 	}
 
 	br.bitSize = bits.Len64(uint64(len(br.blocks)))
-	sort.SliceStable(br.blocks, func(i, j int) bool {
-		var nameOne string
-		if b1, ok := br.blocks[i].(unknownBlock); ok {
-			nameOne = b1.Name
-		} else {
-			nameOne, _ = br.blocks[i].EncodeBlock()
-		}
-		var nameTwo string
-		if b2, ok := br.blocks[j].(unknownBlock); ok {
-			nameTwo = b2.Name
-		} else {
-			nameTwo, _ = br.blocks[j].EncodeBlock()
-		}
-		return fnv1.HashString64(nameOne) < fnv1.HashString64(nameTwo)
+	// Use the registered names so sorting never needs to encode block properties.
+	// Fill by original ID and sort stably: states with equal name hashes must keep their registration order.
+	type entry struct {
+		block    Block
+		nameHash uint64
+	}
+	entries := make([]entry, len(br.blocks))
+	for state, rid := range br.stateRuntimeIDs {
+		entries[rid] = entry{br.blocks[rid], fnv1.HashString64(state.name)}
+	}
+	slices.SortStableFunc(entries, func(a, b entry) int {
+		return cmp.Compare(a.nameHash, b.nameHash)
 	})
+	for i, e := range entries {
+		br.blocks[i] = e.block
+	}
 
 	br.blockInfos = make([]blockInfo, len(br.blocks))
 	br.hashes = intintmap.New(len(br.blocks), 0.999)
