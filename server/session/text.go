@@ -69,73 +69,88 @@ func (s *Session) SendToast(title, message string) {
 	})
 }
 
-// SendScoreboard ...
+// scoreboardState holds the objective and displayed lines last queued for the client.
+type scoreboardState struct {
+	name       string
+	descending bool
+	lines      []string
+}
+
+// SendScoreboard displays sb, updating only the lines that changed.
 func (s *Session) SendScoreboard(sb *scoreboard.Scoreboard) {
 	if s == Nop {
 		return
 	}
-	currentName, currentLines := *s.currentScoreboard.Load(), *s.currentLines.Load()
+	name, descending, lines := sb.Name(), sb.Descending(), sb.Lines()
+	// Lines returns a private copy in display order. Compare the actual names sent
+	// to the client, including the distinct colour codes used for blank lines.
+	for i, line := range lines {
+		if line == "" {
+			lines[i] = "§" + colours[i]
+		}
+	}
 
-	if currentName != sb.Name() {
-		s.RemoveScoreboard()
+	// Keep the diff and its packets ordered with other sends and removals.
+	s.scoreboardMu.Lock()
+	defer s.scoreboardMu.Unlock()
+
+	var remove, add []protocol.ScoreboardEntry
+	if s.scoreboard == nil || s.scoreboard.name != name || s.scoreboard.descending != descending {
+		if s.scoreboard != nil {
+			s.writePacket(&packet.RemoveObjective{ObjectiveName: s.scoreboard.name})
+		}
 		pk := &packet.SetDisplayObjective{
-			DisplaySlot:   "sidebar",
-			ObjectiveName: sb.Name(),
-			DisplayName:   sb.Name(),
+			DisplaySlot:   packet.ScoreboardSlotSidebar,
+			ObjectiveName: name,
+			DisplayName:   name,
 			CriteriaName:  "dummy",
+			SortOrder:     packet.ScoreboardSortOrderAscending,
 		}
-		if sb.Descending() {
+		if descending {
 			pk.SortOrder = packet.ScoreboardSortOrderDescending
-		} else {
-			pk.SortOrder = packet.ScoreboardSortOrderAscending
 		}
 		s.writePacket(pk)
-		name, lines := sb.Name(), append([]string(nil), sb.Lines()...)
-		s.currentScoreboard.Store(&name)
-		s.currentLines.Store(&lines)
-	} else {
-		// Remove all current lines from the scoreboard. We can't replace them without removing them.
-		pk := &packet.SetScore{}
-		for i := range currentLines {
-			pk.Entries = append(pk.Entries, protocol.ScoreboardEntry{
-				IdentityType:  protocol.ScoreboardIdentityRemove,
-				EntryID:       int64(i),
-				ObjectiveName: currentName,
-				Score:         int32(i),
-			})
+		s.scoreboard = &scoreboardState{name: name, descending: descending}
+		add = make([]protocol.ScoreboardEntry, 0, len(lines))
+	}
+
+	previous := s.scoreboard.lines
+	for i := range max(len(previous), len(lines)) {
+		if i < len(previous) && i < len(lines) && previous[i] == lines[i] {
+			continue
 		}
-		if len(pk.Entries) > 0 {
-			s.writePacket(pk)
+		entry := protocol.ScoreboardEntry{EntryID: int64(i), ObjectiveName: name, Score: int32(i)}
+		if i < len(previous) {
+			entry.IdentityType = protocol.ScoreboardIdentityRemove
+			remove = append(remove, entry)
+		}
+		if i < len(lines) {
+			entry.IdentityType = protocol.ScoreboardIdentityFakePlayer
+			entry.DisplayName = lines[i]
+			add = append(add, entry)
 		}
 	}
-	pk := &packet.SetScore{}
-	for k, line := range sb.Lines() {
-		if len(line) == 0 {
-			line = "§" + colours[k]
-		}
-		pk.Entries = append(pk.Entries, protocol.ScoreboardEntry{
-			EntryID:       int64(k),
-			ObjectiveName: sb.Name(),
-			Score:         int32(k),
-			IdentityType:  protocol.ScoreboardIdentityFakePlayer,
-			DisplayName:   line,
-		})
+	// The client needs the old entries removed before their IDs can be reused.
+	if len(remove) > 0 {
+		s.writePacket(&packet.SetScore{Entries: remove})
 	}
-	if len(pk.Entries) > 0 {
-		s.writePacket(pk)
+	if len(add) > 0 {
+		s.writePacket(&packet.SetScore{Entries: add})
 	}
+	s.scoreboard.lines = lines
 }
 
 // colours holds a list of colour codes to be filled out for empty lines in a scoreboard.
 var colours = [15]string{"1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"}
 
-// RemoveScoreboard ...
+// RemoveScoreboard removes the scoreboard currently displayed, if any.
 func (s *Session) RemoveScoreboard() {
-	s.writePacket(&packet.RemoveObjective{ObjectiveName: *s.currentScoreboard.Load()})
-	var name string
-	var lines []string
-	s.currentScoreboard.Store(&name)
-	s.currentLines.Store(&lines)
+	s.scoreboardMu.Lock()
+	defer s.scoreboardMu.Unlock()
+	if s.scoreboard != nil {
+		s.writePacket(&packet.RemoveObjective{ObjectiveName: s.scoreboard.name})
+		s.scoreboard = nil
+	}
 }
 
 // SendBossBar sends a boss bar to the player with the text passed and the health percentage of the bar.
