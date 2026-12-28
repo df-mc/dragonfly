@@ -38,16 +38,31 @@ func NewFlatWithRegistry(biome world.Biome, layers []world.Block, br world.Block
 
 // GenerateChunk ...
 func (f Flat) GenerateChunk(pos world.ChunkPos, chunk *chunk.Chunk) {
-	min, max := int16(chunk.Range().Min()), int16(chunk.Range().Max())
-	n := int16(len(f.layers))
+	// Flat historically uses the maximum Y as an offset from the bottom.
+	// This leaves the top four sections of the Overworld untouched.
+	bottom, height := chunk.Range().Min(), chunk.Range().Max()+1
+	var biomes [4][4][4]uint32
+	for x := range biomes {
+		for y := range biomes[x] {
+			for z := range biomes[x][y] {
+				biomes[x][y][z] = f.biome
+			}
+		}
+	}
+	sections := height / 16
+	for i := range sections {
+		chunk.SetBiomeSection(chunk.SubY(int16(i)), biomes)
+	}
 
+	n := int16(len(f.layers))
 	for x := range uint8(16) {
 		for z := range uint8(16) {
-			for y := int16(0); y <= max; y++ {
-				if y < n {
-					chunk.SetBlock(x, min+y, z, 0, f.layers[n-y-1])
-				}
-				chunk.SetBiome(x, min+y, z, f.biome)
+			for y := int16(0); y < n && int(y) < height; y++ {
+				chunk.SetBlock(x, int16(bottom)+y, z, 0, f.layers[n-y-1])
+			}
+			// Preserve existing biomes beyond the end of a partial section.
+			for y := sections * 16; y < height; y++ {
+				chunk.SetBiome(x, int16(bottom+y), z, f.biome)
 			}
 		}
 	}
