@@ -41,8 +41,8 @@ type Session struct {
 	handlers map[uint32]packetHandler
 	packets  chan packet.Packet
 
-	currentScoreboard atomic.Pointer[string]
-	currentLines      atomic.Pointer[[]string]
+	scoreboardMu sync.Mutex
+	scoreboard   *scoreboardState
 
 	chunkLoader                 *world.Loader
 	chunkRadius, maxChunkRadius int32
@@ -224,11 +224,6 @@ func (conf Config) New(conn Conn) *Session {
 	s.viewLayer = world.NewViewLayer(s)
 	s.openedWindow.Store(inventory.New(1, nil))
 	s.openedPos.Store(&cube.Pos{})
-
-	var scoreboardName string
-	var scoreboardLines []string
-	s.currentScoreboard.Store(&scoreboardName)
-	s.currentLines.Store(&scoreboardLines)
 
 	if conf.BlockRegistry == nil {
 		s.br = world.DefaultBlockRegistry
