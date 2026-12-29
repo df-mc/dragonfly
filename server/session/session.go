@@ -41,6 +41,9 @@ type Session struct {
 	handlers map[uint32]packetHandler
 	packets  chan packet.Packet
 
+	bossBarsMu sync.Mutex
+	bossBars   []bossBar
+
 	currentScoreboard atomic.Pointer[string]
 	currentLines      atomic.Pointer[[]string]
 
@@ -577,6 +580,7 @@ func (s *Session) changeDimension(dim int32, silent bool, c Controllable) {
 		EntityRuntimeID: selfEntityRuntimeID,
 		ActionType:      protocol.PlayerActionDimensionChangeDone,
 	})
+	s.reshowBossBars()
 }
 
 // ChangingDimension returns whether the session is currently changing dimension or not.
