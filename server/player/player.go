@@ -2306,10 +2306,17 @@ func (p *Player) PickBlock(pos cube.Pos) {
 // Teleport teleports the player to a target position in the world. Unlike Move, it immediately changes the
 // position of the player, rather than showing an animation.
 func (p *Player) Teleport(pos mgl64.Vec3) {
+	p.TeleportWithRotation(pos, p.Rotation())
+}
+
+// TeleportWithRotation teleports the player to pos facing rot. Cancelling the
+// teleport leaves both the position and rotation unchanged.
+func (p *Player) TeleportWithRotation(pos mgl64.Vec3, rot cube.Rotation) {
 	ctx := NewEventContext(p.tx, p)
 	if p.Handler().HandleTeleport(ctx, pos); ctx.Cancelled() {
 		return
 	}
+	p.data.Rot = rot
 	p.forceTeleport(pos)
 }
 
