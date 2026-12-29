@@ -309,17 +309,31 @@ func (p *Player) RemoveScoreboard() {
 	p.session().RemoveScoreboard()
 }
 
-// SendBossBar sends a boss bar to the player, so that it will be shown indefinitely at the top of the
-// player's screen.
-// The boss bar may be removed by calling Player.RemoveBossBar().
+// SendBossBar replaces the player's default boss bar. Named bars shown with
+// ShowBossBar are unaffected.
 func (p *Player) SendBossBar(bar bossbar.BossBar) {
 	p.session().SendBossBar(bar.Text(), bar.Colour().Uint8(), bar.HealthPercentage())
 }
 
-// RemoveBossBar removes any boss bar currently active on the player's screen. If no boss bar is currently
-// present, nothing happens.
+// RemoveBossBar removes the default boss bar sent with SendBossBar, if present.
 func (p *Player) RemoveBossBar() {
 	p.session().RemoveBossBar()
+}
+
+// ShowBossBar displays a named boss bar or updates the bar with the same id.
+// The id is local to the player and is not shown on screen.
+func (p *Player) ShowBossBar(id string, bar bossbar.BossBar) {
+	p.session().ShowBossBar(id, bar.Text(), bar.Colour().Uint8(), bar.HealthPercentage())
+}
+
+// HideBossBar removes the named boss bar with the given id, if present.
+func (p *Player) HideBossBar(id string) {
+	p.session().HideBossBar(id)
+}
+
+// ClearBossBars removes all named boss bars and the default boss bar.
+func (p *Player) ClearBossBars() {
+	p.session().ClearBossBars()
 }
 
 // Chat writes a message in the player's server chat (chat.Global by default). The message is prefixed with
