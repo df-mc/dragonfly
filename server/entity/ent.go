@@ -69,8 +69,13 @@ func (e *Ent) SetVelocity(v mgl64.Vec3) {
 
 // Teleport teleports the entity to the position given.
 func (e *Ent) Teleport(pos mgl64.Vec3) {
+	e.TeleportWithRotation(pos, e.Rotation())
+}
+
+// TeleportWithRotation teleports the entity to pos facing rot.
+func (e *Ent) TeleportWithRotation(pos mgl64.Vec3, rot cube.Rotation) {
 	viewers := e.tx.Viewers(e.data.Pos)
-	e.data.Pos = pos
+	e.data.Pos, e.data.Rot = pos, rot
 	for _, v := range viewers {
 		v.ViewEntityTeleport(e, pos)
 	}
